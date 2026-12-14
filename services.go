@@ -97,6 +97,7 @@ const externalLinkBridgeJS = `(function(){
 // ShellService is bound to the frontend: it exposes dsh lifecycle, update
 // management, and configuration to the settings UI.
 type ShellService struct {
+	remote   remoteManager
 	app      *application.App
 	cfg      config.Config
 	proc     *dshproc.Manager
@@ -230,8 +231,10 @@ func (s *ShellService) ServiceStartup(ctx context.Context, _ application.Service
 		log.Printf("[desktop] port %d in use, using %d instead", s.cfg.Port, port)
 	}
 
-	s.proc = dshproc.New(s.cfg.DshBin, s.cfg.HomeDir, port, s.cfg.ExtraArgs,
+	s.remote.cfg = s.cfg.Remote
+	s.proc = dshproc.New(s.cfg.DshBin, s.cfg.HomeDir, port, s.cfg.Args(),
 		func(url string, port int) {
+			s.syncRemote(false)
 			log.Printf("[desktop] dsh URL ready on port %d", port)
 			// If enabled, keep the VS Code dsh-sessions side panel in sync with
 			// the current URL/token after every (re)start. Guarded: only when
@@ -249,6 +252,7 @@ func (s *ShellService) ServiceStartup(ctx context.Context, _ application.Service
 			s.loadDshUI(url)
 		},
 		func(st dshproc.Status) {
+			s.syncRemote(false)
 			if s.onProcState != nil {
 				s.onProcState(st)
 			}
@@ -336,6 +340,10 @@ func (s *ShellService) ServiceShutdown() error {
 	s.stopAutoUpdateCheck()
 	s.destroySettings()
 	if s.proc != nil {
+		s.remote.mu.Lock()
+		s.remote.closed = true
+		s.remote.stop()
+		s.remote.mu.Unlock()
 		s.proc.Cleanup()
 	}
 	return nil
@@ -348,19 +356,22 @@ func (s *ShellService) ServiceShutdown() error {
 var version = "0.1.0"
 
 type Status struct {
-	Dsh     dshproc.Status `json:"dsh"`
-	Update  updater.State  `json:"update"`
-	Config  config.Config  `json:"config"`
-	Version string         `json:"version"`
+	RemoteStatus string         `json:"remoteStatus"`
+	Dsh          dshproc.Status `json:"dsh"`
+	Update       updater.State  `json:"update"`
+	Config       config.Config  `json:"config"`
+	Version      string         `json:"version"`
 }
 
 // GetStatus returns the current aggregate status.
 func (s *ShellService) GetStatus() Status {
+	remote, _ := s.remote.status.Load().(string)
 	return Status{
-		Dsh:     s.proc.StatusSnapshot(),
-		Update:  s.updater.StateSnapshot(),
-		Config:  s.cfg,
-		Version: version,
+		RemoteStatus: remote,
+		Dsh:          s.proc.StatusSnapshot(),
+		Update:       s.updater.StateSnapshot(),
+		Config:       s.cfg,
+		Version:      version,
 	}
 }
 
@@ -648,31 +659,49 @@ func (s *ShellService) GetConfig() config.Config {
 
 // SaveConfig persists configuration and applies live changes.
 func (s *ShellService) SaveConfig(cfg config.Config) error {
+	if err := cfg.Remote.Validate(); err != nil {
+		return err
+	}
 	old := s.cfg
 	if err := config.Save(cfg); err != nil {
 		return err
 	}
 	s.cfg = cfg
+	if old.Remote != cfg.Remote {
+		s.remote.mu.Lock()
+		s.remote.stop()
+		s.remote.cfg = cfg.Remote
+		s.remote.mu.Unlock()
+	}
 
 	// Apply changes that need a dsh restart (smooth — the window stays open
 	// and shows a restarting overlay): port, binary, DSH_HOME, extra args.
 	needsRestart := false
 	if s.proc != nil {
 		cur := s.proc.StatusSnapshot()
-		if cfg.Port != 0 && cfg.Port != cur.Port {
+		if cfg.Port != old.Port {
 			log.Printf("[desktop] config port changed to %d", cfg.Port)
 			needsRestart = true
 		}
-		if cfg.DshBin != old.DshBin || cfg.HomeDir != old.HomeDir || !slices.Equal(cfg.ExtraArgs, old.ExtraArgs) {
+		if cfg.DshBin != old.DshBin || cfg.HomeDir != old.HomeDir || !slices.Equal(cfg.Args(), old.Args()) {
 			log.Printf("[desktop] config dsh bin/home/args changed")
 			needsRestart = true
 		}
 		if needsRestart {
-			s.proc.SetConfig(cfg.DshBin, cfg.HomeDir, cfg.Port, cfg.ExtraArgs)
-			s.restartDshSmooth()
+			port := cur.Port
+			if cfg.Port != old.Port {
+				port, _ = resolvePort(cfg.Port)
+			}
+			s.proc.SetConfig(cfg.DshBin, cfg.HomeDir, port, cfg.Args())
+			if err := s.restartDshSmooth(); err != nil {
+				return err
+			}
 		}
 	}
 
+	if old.Remote != cfg.Remote {
+		s.syncRemote(true)
+	}
 	// Channel change: re-point the updater and re-check.
 	if cfg.Channel != "" && cfg.Channel != old.Channel && s.updater != nil {
 		log.Printf("[desktop] update channel set to %q", cfg.Channel)

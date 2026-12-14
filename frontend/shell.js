@@ -1,4 +1,4 @@
-import { Call, Events } from "/wails/runtime.js";
+import { Browser, Clipboard, Call, Events } from "/wails/runtime.js";
 
 const $ = (id) => document.getElementById(id);
 const isSettings = new URLSearchParams(location.search).has("settings");
@@ -9,6 +9,7 @@ if (isSettings) document.title = "DshShell 设置";
 
 // IDs match the Wails ShellService bindings.
 const M = {
+  SSHHosts: 153702082, TestRemote: 3879143965, ReconnectRemote: 1338663710,
   GetStatus: 1868121791,
   RestartDsh: 2831811313,
   CheckUpdate: 3586644892,
@@ -78,6 +79,7 @@ function render() {
   $("updateDetails").hidden = details === "";
   setText("log", redact(details));
   if (!baseline && state.config) populateForm(state.config);
+  renderRemote();
   updateSaveButton();
 }
 
@@ -100,6 +102,11 @@ async function refresh() {
 
 function readForm() {
   return {
+    remoteAccess: {
+      enabled: $("remoteEnabled").checked, mode: $("remoteMode").value,
+      domain: $("remoteDomain").value.trim().toLowerCase(),
+      ssh: { host: $("sshHost").value.trim(), remotePort: Number($("sshPort").value) },
+    },
     port: Number($("cfgPort").value),
     homeDir: $("cfgHome").value.trim(),
     dshBin: $("cfgBin").value.trim(),
@@ -114,6 +121,12 @@ function readForm() {
 }
 
 function populateForm(cfg) {
+  const remote = cfg.remoteAccess;
+  $("remoteEnabled").checked = remote.enabled;
+  $("remoteMode").value = remote.mode || "ssh";
+  $("remoteDomain").value = remote.domain;
+  $("sshHost").value = remote.ssh.host;
+  $("sshPort").value = remote.ssh.remotePort || 13080;
   $("cfgPort").value = cfg.port ?? 0;
   $("cfgHome").value = cfg.homeDir || "";
   $("cfgBin").value = cfg.dshBin || "";
@@ -161,8 +174,8 @@ async function saveConfig(event) {
     showConfigMessage(restartChanged ? "配置已保存，dsh 正在应用服务设置。"
       : cfg.startMaximized !== old.startMaximized ? "配置已保存；最大化将在下次启动时生效。"
       : "配置已保存", "good");
-  } catch {
-    showConfigMessage("保存失败，配置未确认。请重试或检查应用日志。", "error");
+  } catch (err) {
+    showConfigMessage(redact(err.message || "保存失败，请检查配置"), "error");
   } finally {
     saving = false;
     for (const fieldset of fieldsets) fieldset.disabled = false;
@@ -200,9 +213,48 @@ async function runAction(method, failureMessage) {
   }
 }
 
+let remoteBusy = false;
+function renderRemote() {
+  const r = readForm().remoteAccess;
+  const ssh = r.mode === "ssh";
+  $("remoteFields").hidden = !r.enabled;
+  $("remoteDomain").disabled = !r.enabled;
+  $("sshFields").hidden = !ssh;
+  $("sshHost").disabled = $("sshPort").disabled = !r.enabled || !ssh;
+  $("remoteActions").hidden = !r.enabled || isDirty();
+  $("remoteRetry").hidden = !ssh;
+  const status = state.remoteStatus || "等待本地服务";
+  setBadge("remoteStatus", status, status === "隧道已连接" ? "good" : /失败|错误|断开/.test(status) ? "error" : "neutral");
+  setText("localTarget", `跟随本地服务：127.0.0.1:${state.dsh.port || "—"} · 退出桌面应用时断开`);
+  setText("remoteURL", `https://${r.domain}`);
+  for (const btn of $("remoteActions").querySelectorAll("button")) btn.disabled = remoteBusy || saving;
+}
+async function remoteAction(id) {
+  if (remoteBusy || isDirty()) return;
+  remoteBusy = true;
+  renderRemote();
+  const url = $("remoteURL").textContent;
+  setText("remoteResult", "处理中…");
+  try {
+    let result = "";
+    if (id === "remoteTest") result = await call("TestRemote");
+    if (id === "remoteRetry") { await call("ReconnectRemote"); result = "已请求重新连接"; }
+    if (id === "remoteCopy") { await Clipboard.SetText(url); result = "已复制地址"; }
+    if (id === "remoteOpen") await Browser.OpenURL(url);
+    setText("remoteResult", result);
+  } catch (err) { setText("remoteResult", redact(err.message || "操作失败")); }
+  finally { remoteBusy = false; await refresh(); renderRemote(); }
+}
+
 if (isSettings) {
+  call("SSHHosts").then(hosts => {
+    for (const host of hosts || []) $("sshHosts").append(new Option(host, host));
+  }).catch(() => setText("remoteResult", "读取 SSH 别名失败，可手动输入"));
+  for (const btn of $("remoteActions").querySelectorAll("button")) btn.onclick = () => remoteAction(btn.id);
   $("configForm").addEventListener("submit", saveConfig);
   $("configForm").addEventListener("input", () => {
+    setText("remoteResult", "");
+    renderRemote();
     showConfigMessage(isDirty() ? "有未保存的更改" : "没有未保存的更改");
     updateSaveButton();
   });

@@ -4,12 +4,16 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 )
 
 // Config is the persisted desktop-shell configuration.
 type Config struct {
+	Remote RemoteAccess `json:"remoteAccess"`
 	// Port is the preferred port for the dsh web server (0 = let dsh pick /
 	// use default 3080). The shell keeps the port stable across restarts so
 	// the same authenticated cookie stays valid for the browser session.
@@ -64,6 +68,7 @@ type Config struct {
 func Default() Config {
 	return Config{
 		Port:                3080,
+		Remote:              RemoteAccess{Mode: "ssh", SSH: SSH{RemotePort: 13080}},
 		AutoUpdate:          true,
 		UpdateIntervalHours: 6,
 		Channel:             "alpha",
@@ -117,4 +122,40 @@ func Save(cfg Config) error {
 		return err
 	}
 	return os.Rename(tmp, p)
+}
+
+type RemoteAccess struct {
+	Enabled bool   `json:"enabled"`
+	Mode    string `json:"mode"`
+	Domain  string `json:"domain"`
+	SSH     SSH    `json:"ssh"`
+}
+type SSH struct {
+	Host       string `json:"host"`
+	RemotePort int    `json:"remotePort"`
+}
+
+var domainPattern = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$`)
+var aliasPattern = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
+
+func (r RemoteAccess) Validate() error {
+	if !r.Enabled {
+		return nil
+	}
+	if len(r.Domain) > 253 || !domainPattern.MatchString(r.Domain) {
+		return errors.New("请输入域名，不含协议、端口或路径")
+	}
+	if r.Mode == "proxy" {
+		return nil
+	}
+	if r.Mode != "ssh" || !aliasPattern.MatchString(r.SSH.Host) || r.SSH.RemotePort < 1 || r.SSH.RemotePort > 65535 {
+		return errors.New("请检查连接方式、SSH 别名和远程端口")
+	}
+	return nil
+}
+func (c Config) Args() []string {
+	if !c.Remote.Enabled || c.Remote.Validate() != nil {
+		return c.ExtraArgs
+	}
+	return append(slices.Clone(c.ExtraArgs), "--trusted-host", c.Remote.Domain)
 }
