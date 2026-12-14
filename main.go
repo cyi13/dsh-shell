@@ -189,11 +189,13 @@ func main() {
 	// cause of "Cmd+W force-quits the app". We handle Cmd+W ourselves via a
 	// window key binding below (hide to tray / quit, per the setting).
 	mainMenu := app.Menu.New()
-	mainMenu.AddRole(application.AppMenu)    // About / Hide / Quit (Cmd+Q)
-	mainMenu.AddRole(application.EditMenu)   // cut / copy / paste inside dsh
-	mainMenu.AddRole(application.ViewMenu)   // reload / zoom / fullscreen
+	mainMenu.AddRole(application.AppMenu)  // About / Hide / Quit (Cmd+Q)
+	mainMenu.AddRole(application.EditMenu) // cut / copy / paste inside dsh
+	// 替换默认刷新，避免 Cmd+R 只刷新当前的启动页。
+	mainMenu.AddRole(application.ViewMenu)
+	mainMenu.FindByRole(application.ViewMenu).SetLabel("显示")
+	reload := mainMenu.FindByRole(application.Reload).SetLabel("重新加载 dsh 界面").SetEnabled(false)
 	mainMenu.AddRole(application.WindowMenu) // minimise / zoom
-	app.Menu.SetApplicationMenu(mainMenu)
 
 	// Start on the embedded splash. ServiceStartup loads the authenticated
 	// dsh URL through the native WebView once the child is ready.
@@ -236,7 +238,9 @@ func main() {
 
 	// System tray / menu-bar icon: status, open, settings, restart, update,
 	// quit; closing the window hides to tray so dsh keeps serving.
-	setupTray(app, window, svc)
+	reload.OnClick(func(*application.Context) { svc.reloadDshUI() })
+	app.Menu.SetApplicationMenu(mainMenu)
+	setupTray(app, window, svc, reload)
 
 	// Intercept Cmd+W ourselves (the v3 default File > Close menu item that
 	// used to own Cmd+W is gone — see the custom application menu above). With

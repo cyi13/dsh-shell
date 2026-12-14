@@ -9,9 +9,12 @@
 <body>
   <main id="splash" class="splash">
     <p class="eyebrow">DSHSHELL</p>
-    <h1>正在启动 DeepSeek Harness</h1>
+    <h1 id="splashTitle">正在启动 DeepSeek Harness</h1>
     <p id="splashStatus" class="muted" role="status">dsh 就绪后将自动打开主界面。</p>
-    <button id="splashOpen" type="button" hidden>在浏览器打开</button>
+    <div class="actions" id="splashActions" hidden>
+      <button id="splashResume" class="primary" type="button">返回主界面</button>
+      <button id="splashOpen" type="button">在浏览器打开</button>
+    </div>
   </main>
 
   <div id="settings" class="settings" hidden>

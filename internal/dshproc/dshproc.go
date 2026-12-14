@@ -257,6 +257,7 @@ func (m *Manager) scan(ctx context.Context, stdout io.Reader) {
 				m.port = port
 			}
 			onURL := m.onURL
+			m.notifyLocked()
 			m.mu.Unlock()
 			m.logf("dsh ready: %s", u)
 			if onURL != nil {

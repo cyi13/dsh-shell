@@ -45,8 +45,10 @@ function render() {
     : dsh.running ? ["启动中", "pending"]
     : dsh.err ? ["启动失败", "error"] : ["未运行", "neutral"];
   if (!isSettings) {
-    setText("splashStatus", dsh.err ? "dsh 启动失败，请从菜单栏打开设置。" : "dsh 就绪后将自动打开主界面。");
-    $("splashOpen").hidden = !dsh.url;
+    const ready = Boolean(dsh.running && dsh.url);
+    setText("splashTitle", ready ? "DeepSeek Harness 已就绪" : "正在启动 DeepSeek Harness");
+    setText("splashStatus", ready ? "若未自动跳转，请点击返回主界面。" : dsh.err ? "dsh 启动失败，请从菜单栏打开设置。" : "dsh 就绪后将自动打开主界面。");
+    $("splashActions").hidden = !ready;
     return;
   }
 
@@ -269,6 +271,13 @@ if (isSettings) {
     setText("vscodeHint", installed ? "已检测到 dsh-sessions 扩展；dsh 就绪时同步。" : "未检测到 dsh-sessions 扩展，同步不会生效。");
   }).catch(() => {});
 } else {
+  // 历史导航可能直接恢复缓存文档，不会再次触发子进程就绪回调。
+  const resume = () => Events.Emit("splash:resume");
+  window.addEventListener("pageshow", (event) => {
+    const navigation = performance.getEntriesByType("navigation")[0];
+    if (event.persisted || navigation?.type === "back_forward" || navigation?.type === "reload") resume();
+  });
+  $("splashResume").addEventListener("click", resume);
   $("splashOpen").addEventListener("click", openInBrowser);
 }
 void refresh();

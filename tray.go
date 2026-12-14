@@ -13,7 +13,7 @@ import (
 // setupTray creates the menu-bar (macOS) / system-tray icon, wires its menu to
 // the shell service, and makes closing the window hide to tray instead of
 // quitting (so dsh keeps serving in the background).
-func setupTray(app *application.App, window application.Window, svc *ShellService) *application.SystemTray {
+func setupTray(app *application.App, window application.Window, svc *ShellService, reload *application.MenuItem) *application.SystemTray {
 	tray := app.SystemTray.New()
 
 	// Use the app icon as the tray image. On macOS a template icon is ideal,
@@ -31,6 +31,7 @@ func setupTray(app *application.App, window application.Window, svc *ShellServic
 
 		if svc.proc == nil {
 			m.Add("初始化中…").SetEnabled(false)
+			m.Add("重新加载 dsh 界面").SetEnabled(false)
 			m.AddSeparator()
 			m.Add("退出").OnClick(func(*application.Context) {
 				app.Quit()
@@ -48,16 +49,14 @@ func setupTray(app *application.App, window application.Window, svc *ShellServic
 			m.Add("打开 dsh 界面").OnClick(func(*application.Context) {
 				svc.ShowDsh()
 			})
-			m.Add("重新加载 dsh 界面").SetEnabled(status.Running).OnClick(func(*application.Context) {
-				// 点击时重新取地址，避免重启后沿用菜单创建时的旧认证信息。
-				current := svc.proc.StatusSnapshot()
-				if current.Running && current.URL != "" {
-					svc.loadDshUI(current.URL)
-					window.Show()
-					window.Focus()
-				}
-			})
 		}
+		ready := status.Running && status.URL != ""
+		reload.SetEnabled(ready)
+		m.Add("重新加载 dsh 界面").SetEnabled(ready).OnClick(func(*application.Context) {
+			svc.reloadDshUI()
+			window.Show()
+			window.Focus()
+		})
 		m.Add("设置面板").OnClick(func(*application.Context) {
 			// The settings panel is a separate window: show it without touching
 			// the main window's dsh page (no navigation, no reload).
@@ -123,7 +122,6 @@ func setupTray(app *application.App, window application.Window, svc *ShellServic
 	// so the refresh is dispatched asynchronously.
 	svc.onProcState = func(st dshproc.Status) {
 		go func() {
-			time.Sleep(300 * time.Millisecond)
 			application.InvokeSync(func() {
 				tray.SetMenu(buildMenu())
 			})

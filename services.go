@@ -307,11 +307,22 @@ func (s *ShellService) ServiceStartup(ctx context.Context, _ application.Service
 	// close button (X). Because the settings panel is a separate window, the
 	// main dsh window underneath is never unloaded — closing is just hiding.
 	if s.app != nil && s.app.Event != nil {
+		s.app.Event.On("splash:resume", func(_ *application.CustomEvent) {
+			s.reloadDshUI()
+		})
 		s.app.Event.On("settings:close", func(_ *application.CustomEvent) {
 			s.CloseSettings()
 		})
 	}
 	return nil
+}
+
+// 恢复启动页时只使用当前进程的地址，不沿用历史页中的认证信息。
+func (s *ShellService) reloadDshUI() {
+	current := s.proc.StatusSnapshot()
+	if current.Running && current.URL != "" {
+		s.loadDshUI(current.URL)
+	}
 }
 
 // ShowSettings reveals the dedicated settings window (creating it on first
