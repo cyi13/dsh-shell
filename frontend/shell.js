@@ -1,0 +1,223 @@
+import { Call, Events } from "/wails/runtime.js";
+
+const $ = (id) => document.getElementById(id);
+const isSettings = new URLSearchParams(location.search).has("settings");
+$("settings").hidden = !isSettings;
+$("splash").hidden = isSettings;
+document.body.classList.toggle("settings-mode", isSettings);
+if (isSettings) document.title = "DshShell 设置";
+
+// IDs match the Wails ShellService bindings.
+const M = {
+  GetStatus: 1868121791,
+  RestartDsh: 2831811313,
+  CheckUpdate: 3586644892,
+  InstallUpdate: 3957093619,
+  OpenInBrowser: 4117313204,
+  SaveConfig: 1910403504,
+  VscodeDshSessionsDetected: 3397065383,
+};
+const call = (method, ...args) => Call.ByID(M[method], ...args);
+const setText = (id, text) => {
+  if ($(id).textContent !== text) $(id).textContent = text;
+};
+const setBadge = (id, text, tone) => {
+  setText(id, text);
+  $(id).dataset.tone = tone;
+};
+const address = (url) => {
+  try { return new URL(url).origin; } catch { return "—"; }
+};
+const redact = (text) => text.replace(/([?&]token=)[^&\s"'<>]+/gi, "$1[已隐藏]");
+
+let state;
+let refreshing = false;
+let action = "";
+let baseline;
+let saving = false;
+const fieldsets = [...$("configForm").querySelectorAll("fieldset")];
+const formatCheck = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+
+function render() {
+  const { dsh, update: upd } = state;
+  const [status, tone] = dsh.running && dsh.url ? ["运行中", "good"]
+    : dsh.running ? ["启动中", "pending"]
+    : dsh.err ? ["启动失败", "error"] : ["未运行", "neutral"];
+  if (!isSettings) {
+    setText("splashStatus", dsh.err ? "dsh 启动失败，请从菜单栏打开设置。" : "dsh 就绪后将自动打开主界面。");
+    $("splashOpen").hidden = !dsh.url;
+    return;
+  }
+
+  setBadge("dshStatus", status, tone);
+  setText("dshPid", dsh.pid ? `PID ${dsh.pid}` : "");
+  setText("dshVersion", upd.currentVersion || "—");
+  setText("dshUrl", address(dsh.url));
+  const lastCheck = Date.parse(upd.lastCheck);
+  const hasChecked = Number.isFinite(lastCheck) && lastCheck > 0;
+  const installing = action === "InstallUpdate" || upd.installing;
+  const checking = action === "CheckUpdate" || upd.checking;
+  const restarting = action === "RestartDsh";
+  const [updateStatus, updateTone] = installing ? ["安装中", "pending"]
+    : checking ? ["检查中", "pending"]
+    : upd.lastError ? ["更新出错", "error"]
+    : upd.updateAvailable ? ["有新版本", "good"]
+    : hasChecked ? ["已是最新", "neutral"] : ["未检查", "neutral"];
+  setBadge("updateStatus", updateStatus, updateTone);
+  setText("updateLatest", upd.latestVersion || "—");
+  setText("updateLastCheck", hasChecked ? formatCheck.format(lastCheck) : "—");
+  $("btnOpen").disabled = !dsh.url;
+  $("btnRestart").disabled = Boolean(action) || installing || saving;
+  setText("btnRestart", restarting ? "重启中…" : "重启 dsh");
+  $("btnCheck").disabled = Boolean(action) || installing || checking;
+  setText("btnCheck", checking ? "检查中…" : "检查更新");
+  $("btnInstall").hidden = !upd.updateAvailable && !installing;
+  $("btnInstall").disabled = Boolean(action) || installing || checking || saving;
+  setText("btnInstall", installing ? "安装中…" : "安装更新");
+  const details = [upd.lastError, ...(upd.log || []).slice(-8)].filter(Boolean).join("\n");
+  $("updateDetails").hidden = details === "";
+  setText("log", redact(details));
+  if (!baseline && state.config) populateForm(state.config);
+  updateSaveButton();
+}
+
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    state = await call("GetStatus");
+    render();
+  } catch {
+    if (!isSettings) setText("splashStatus", "暂时无法读取服务状态，请从菜单栏查看设置。");
+    else {
+      setBadge("dshStatus", "连接失败", "error");
+      if (!baseline) showConfigMessage("无法读取配置", "error");
+    }
+  } finally {
+    refreshing = false;
+  }
+}
+
+function readForm() {
+  return {
+    port: Number($("cfgPort").value),
+    homeDir: $("cfgHome").value.trim(),
+    dshBin: $("cfgBin").value.trim(),
+    channel: $("cfgChannel").value,
+    autoUpdate: $("cfgAutoUpdate").checked,
+    updateIntervalHours: Number($("cfgInterval").value) || 6,
+    closeToTray: $("cfgCloseToTray").checked,
+    startMaximized: $("cfgStartMaximized").checked,
+    syncVscodeURL: $("cfgSyncVscode").checked,
+    postUpdateScript: $("cfgPostUpdate").value.trim(),
+  };
+}
+
+function populateForm(cfg) {
+  $("cfgPort").value = cfg.port ?? 0;
+  $("cfgHome").value = cfg.homeDir || "";
+  $("cfgBin").value = cfg.dshBin || "";
+  $("cfgChannel").value = cfg.channel === "stable" ? "stable" : "alpha";
+  $("cfgAutoUpdate").checked = cfg.autoUpdate !== false;
+  $("cfgInterval").value = cfg.updateIntervalHours || 6;
+  $("cfgCloseToTray").checked = cfg.closeToTray !== false;
+  $("cfgStartMaximized").checked = cfg.startMaximized !== false;
+  $("cfgSyncVscode").checked = Boolean(cfg.syncVscodeURL);
+  $("cfgPostUpdate").value = cfg.postUpdateScript || "";
+  baseline = readForm();
+  for (const fieldset of fieldsets) fieldset.disabled = false;
+  showConfigMessage("没有未保存的更改");
+}
+
+function isDirty() {
+  return Boolean(baseline) && JSON.stringify(readForm()) !== JSON.stringify(baseline);
+}
+
+function updateSaveButton() {
+  $("btnSaveCfg").disabled = !isDirty() || saving || action === "RestartDsh" || action === "InstallUpdate" || Boolean(state?.update.installing);
+  setText("btnSaveCfg", saving ? "保存中…" : "保存配置");
+}
+
+function showConfigMessage(message, tone = "neutral") {
+  $("cfgMsg").dataset.tone = tone;
+  setText("cfgMsg", message);
+}
+
+async function saveConfig(event) {
+  event.preventDefault();
+  if ($("btnSaveCfg").disabled) return;
+  const cfg = readForm();
+  const old = baseline;
+  saving = true;
+  for (const fieldset of fieldsets) fieldset.disabled = true;
+  showConfigMessage("正在保存配置…");
+  render();
+  try {
+    // Read current extra arguments from the backend; this form does not edit them.
+    const { config } = await call("GetStatus");
+    await call("SaveConfig", { ...cfg, extraArgs: config.extraArgs || [] });
+    baseline = cfg;
+    const restartChanged = cfg.port !== old.port || cfg.homeDir !== old.homeDir || cfg.dshBin !== old.dshBin;
+    showConfigMessage(restartChanged ? "配置已保存，dsh 正在应用服务设置。"
+      : cfg.startMaximized !== old.startMaximized ? "配置已保存；最大化将在下次启动时生效。"
+      : "配置已保存", "good");
+  } catch {
+    showConfigMessage("保存失败，配置未确认。请重试或检查应用日志。", "error");
+  } finally {
+    saving = false;
+    for (const fieldset of fieldsets) fieldset.disabled = false;
+    render();
+    void refresh();
+  }
+}
+
+function showActionError(message) {
+  $("runtimeMsg").hidden = false;
+  $("runtimeMsg").dataset.tone = "error";
+  setText("runtimeMsg", message);
+}
+
+async function openInBrowser() {
+  try { await call("OpenInBrowser"); } catch {
+    if (isSettings) showActionError("无法打开浏览器。请重试或检查应用日志。");
+    else setText("splashStatus", "无法打开浏览器，请从菜单栏重试。");
+  }
+}
+
+async function runAction(method, failureMessage) {
+  if (action || !state) return;
+  action = method;
+  $("runtimeMsg").hidden = true;
+  render();
+  try {
+    await call(method);
+  } catch {
+    showActionError(failureMessage);
+  } finally {
+    await refresh();
+    action = "";
+    render();
+  }
+}
+
+if (isSettings) {
+  $("configForm").addEventListener("submit", saveConfig);
+  $("configForm").addEventListener("input", () => {
+    showConfigMessage(isDirty() ? "有未保存的更改" : "没有未保存的更改");
+    updateSaveButton();
+  });
+  $("btnOpen").addEventListener("click", openInBrowser);
+  $("btnRestart").addEventListener("click", () => runAction("RestartDsh", "重启失败，请检查应用日志。"));
+  $("btnCheck").addEventListener("click", () => runAction("CheckUpdate", "无法开始检查更新。"));
+  $("btnInstall").addEventListener("click", () => runAction("InstallUpdate", "无法开始安装更新。"));
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") Events.Emit("settings:close");
+  });
+  call("VscodeDshSessionsDetected").then((installed) => {
+    setText("vscodeHint", installed ? "已检测到 dsh-sessions 扩展；dsh 就绪时同步。" : "未检测到 dsh-sessions 扩展，同步不会生效。");
+  }).catch(() => {});
+} else {
+  $("splashOpen").addEventListener("click", openInBrowser);
+}
+void refresh();
+setInterval(refresh, 3000);

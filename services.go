@@ -28,8 +28,8 @@ const restartOverlayJS = `(function(){
     if (document.getElementById('dsh-desktop-restarting')) return;
     var st = document.createElement('style');
     st.textContent = '@keyframes dshDesktopSpin{to{transform:rotate(360deg)}}';
-    document.head.appendChild(st);
     var d = document.createElement('div');
+    d.appendChild(st);
     d.id = 'dsh-desktop-restarting';
     d.setAttribute('style', [
       'position:fixed','left:0','top:0','right:0','bottom:0',
@@ -51,33 +51,48 @@ const restartOverlayJS = `(function(){
   } catch (e) {}
 })();`
 
-// navigateJS builds a page script that navigates the window to url while
-// keeping the restart experience seamless:
-//   - it removes the restarting overlay if one is present;
-//   - if the current page is already exactly the target URL (same-port restart
-//     with an unchanged token), a location.replace would be a no-op, so it
-//     forces a reload to pick up the fresh dsh process;
-//   - otherwise it navigates via location.replace (cross-origin safe, unlike
-//     v3's runtime SetURL).
-func navigateJS(url string) string {
-	js := "(function(){try{var el=document.getElementById('dsh-desktop-restarting');if(el)el.remove();}catch(e){}var target=" +
-		strconv.Quote(url) +
-		";try{if(location.href===target){location.reload();}else{location.replace(target);}}catch(e){location.href=target;}})();"
-	return js
-}
+const clearRestartOverlayJS = `(function(){var el=document.getElementById('dsh-desktop-restarting');if(el)el.remove();})();`
 
-// navigateFromSplashJS navigates to url ONLY while the window is still on the
-// local splash (the wails:// origin). Once the page is a real http(s) dsh page
-// it does nothing. This is what a navigation RETRY must use: on a same-process
-// restart the dsh SPA may rewrite location while loading, so a "navigate if
-// URL differs" retry would wrongly force a second full page load (the
-// double-flash after a restart). The retry is only meant as a safety net for
-// the very first launch, when the splash has not yet handed over to dsh.
-func navigateFromSplashJS(url string) string {
-	return "(function(){try{if(location.protocol==='http:'||location.protocol==='https:')return;var target=" +
-		strconv.Quote(url) +
-		";location.replace(target);}catch(e){}})();"
-}
+// externalLinkBridgeJS hands HTTP(S) links opened from the dsh page over to
+// the shell. WKWebView cannot create windows without a UIDelegate
+// createWebViewWithConfiguration implementation (which the Wails v3 backend
+// does not provide), so window.open and target=_blank silently do nothing
+// inside the shell. This script forwards both to the host through the
+// "external" message handler, where handleRawMessage opens the system browser.
+// Idempotent per document.
+const externalLinkBridgeJS = `(function(){
+  try {
+    if (window.__dshDesktopExternalLinks) return;
+    window.__dshDesktopExternalLinks = true;
+    var bridge = function(url){
+      try {
+        var handlers = window.webkit && window.webkit.messageHandlers;
+        if (!handlers || !handlers.external) return false;
+        handlers.external.postMessage('dsh-desktop:open:' + url);
+        return true;
+      } catch (e) { return false; }
+    };
+    var nativeOpen = window.open;
+    window.open = function(url){
+      if (typeof url === 'string' && /^https?:\/\//i.test(url) && bridge(url)) return null;
+      return nativeOpen ? nativeOpen.apply(window, arguments) : null;
+    };
+    document.addEventListener('click', function(event){
+      if (event.defaultPrevented || event.button !== 0) return;
+      var node = event.target;
+      while (node && node.nodeType === 3) node = node.parentNode;
+      if (!node || typeof node.closest !== 'function') return;
+      var anchor = node.closest('a[href]');
+      if (!anchor) return;
+      if (anchor.target !== '_blank' && anchor.target !== '_new') return;
+      var href = anchor.href || '';
+      if (!/^https?:\/\//i.test(href)) return;
+      if (!bridge(href)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, true);
+  } catch (e) {}
+})();`
 
 // ShellService is bound to the frontend: it exposes dsh lifecycle, update
 // management, and configuration to the settings UI.
@@ -217,7 +232,7 @@ func (s *ShellService) ServiceStartup(ctx context.Context, _ application.Service
 
 	s.proc = dshproc.New(s.cfg.DshBin, s.cfg.HomeDir, port, s.cfg.ExtraArgs,
 		func(url string, port int) {
-			log.Printf("[desktop] dsh URL ready: %s", url)
+			log.Printf("[desktop] dsh URL ready on port %d", port)
 			// If enabled, keep the VS Code dsh-sessions side panel in sync with
 			// the current URL/token after every (re)start. Guarded: only when
 			// the extension is installed and the user already configured the
@@ -228,22 +243,10 @@ func (s *ShellService) ServiceStartup(ctx context.Context, _ application.Service
 					syncVscodeURL(home, url)
 				}()
 			}
-			// Navigate the whole window to dsh. navigateJS removes any
-			// "restarting…" overlay and handles the same-URL reload case so a
-			// same-port restart (after an update or a crash) recovers without
-			// leaving the window on a stale page. The splash's own inline
-			// script also auto-navigates on first launch.
-			s.navigateTo(url)
-			// Fallback in case the first navigation ran before the WebView was
-			// ready. It acts ONLY while the window is still on the local splash
-			// (wails://): once it is on a real dsh page it does nothing. Using a
-			// "URL differs → navigate" retry here would make a restarted dsh
-			// (whose SPA rewrites location during load) load a SECOND time —
-			// the double "new session ↔ session" flash.
-			time.AfterFunc(1500*time.Millisecond, func() {
-				log.Printf("[desktop] retry navigation to %s", url)
-				s.navigateFromSplash(url)
-			})
+			// DSH rejects script navigation from the cross-site splash. Use a
+			// native top-level load so DSH can exchange the launch token for a
+			// session cookie without changing its authentication policy.
+			s.loadDshUI(url)
 		},
 		func(st dshproc.Status) {
 			if s.onProcState != nil {
@@ -279,6 +282,8 @@ func (s *ShellService) ServiceStartup(ctx context.Context, _ application.Service
 	if s.cfg.Channel == "stable" {
 		s.updater.SetChannel("stable")
 	}
+	// 更新后脚本：内核被 npm install -g 覆盖后重新打本地补丁。
+	s.updater.SetPostUpdateScript(s.cfg.PostUpdateScript)
 
 	if err := s.proc.Start(); err != nil {
 		log.Printf("[desktop] start dsh: %v", err)
@@ -373,26 +378,25 @@ func (s *ShellService) showRestartingOverlay() {
 	}
 }
 
-// navigateTo points the window at url (see navigateJS). It removes the
-// restarting overlay and forces a reload when already on the target URL.
-func (s *ShellService) navigateTo(url string) {
+// 不依赖导航替换旧文档来清除遮罩。仍由原生 WebView 加载带认证信息的地址。
+func (s *ShellService) loadDshUI(url string) {
 	if s.window != nil {
-		s.window.ExecJS(navigateJS(url))
+		s.window.ExecJS(clearRestartOverlayJS)
+		s.window.SetURL(url)
 	}
 }
 
-// navigateFromSplash points the window at url only while it is still on the
-// local splash page (see navigateFromSplashJS). Used as the navigation retry
-// safety net: it must never act once the window is already on a real dsh page,
-// or a restarted dsh SPA could be reloaded a second time (double flash).
-func (s *ShellService) navigateFromSplash(url string) {
+// installExternalLinkBridge teaches the page shown in the main window to hand
+// HTTP(S) links to the shell (see externalLinkBridgeJS). Called after every
+// finished navigation; the script itself makes repeated calls cheap.
+func (s *ShellService) installExternalLinkBridge() {
 	if s.window != nil {
-		s.window.ExecJS(navigateFromSplashJS(url))
+		s.window.ExecJS(externalLinkBridgeJS)
 	}
 }
 
 // navigateIfChanged points the window at url only when it is not already
-// there (see navigateChangedJS). Used by ShowDsh and deep links, which must
+// there (see navigateChangedJS). Used by deep links, which must
 // navigate across pages but never reload a page that is already showing the
 // target URL.
 func (s *ShellService) navigateIfChanged(url string) {
@@ -407,7 +411,11 @@ func (s *ShellService) navigateIfChanged(url string) {
 // is ready again. The window never closes and never shows a dead connection.
 func (s *ShellService) restartDshSmooth() error {
 	s.showRestartingOverlay()
-	return s.proc.Restart()
+	err := s.proc.Restart()
+	if err != nil && s.window != nil {
+		s.window.ExecJS(clearRestartOverlayJS)
+	}
+	return err
 }
 
 // RestartDsh restarts the dsh child process. Because a restart kills the
@@ -449,10 +457,9 @@ func (s *ShellService) StopDsh() {
 
 // navigateChangedJS navigates to url only when the window is not already on
 // that exact URL. Used by ShowDsh, which must not reload a page that is
-// already the live dsh UI (unlike navigateJS, whose same-URL branch reloads to
-// pick up a freshly restarted dsh).
+// already the live dsh UI.
 func navigateChangedJS(url string) string {
-	return "(function(){try{var el=document.getElementById('dsh-desktop-restarting');if(el)el.remove();}catch(e){}var target=" +
+	return clearRestartOverlayJS + "(function(){var target=" +
 		strconv.Quote(url) +
 		";try{if(location.href!==target){location.replace(target);}}catch(e){location.href=target;}})();"
 }
@@ -584,6 +591,8 @@ func (s *ShellService) InstallUpdate() error {
 		// dsh is back.
 		if err := s.restartDshSmooth(); err != nil {
 			log.Printf("[desktop] restart dsh after update: %v", err)
+			s.notifyDialog("dsh 更新后重启失败", err.Error(), true)
+			return
 		}
 		version := s.updater.StateSnapshot().CurrentVersion
 		if version == "" {
@@ -677,6 +686,11 @@ func (s *ShellService) SaveConfig(cfg config.Config) error {
 				log.Printf("[desktop] update check after channel change: %v", err)
 			}
 		}()
+	}
+
+	// 更新后脚本只在下一次安装更新时生效，不需要重启 dsh。
+	if s.updater != nil {
+		s.updater.SetPostUpdateScript(cfg.PostUpdateScript)
 	}
 
 	// Refresh runtime mirrors (close-to-tray etc.) and restart the periodic

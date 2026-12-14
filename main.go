@@ -4,6 +4,7 @@ import (
 	"embed"
 	"io"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -82,6 +83,33 @@ func execLookPathOK(name string) bool {
 	return err == nil
 }
 
+// externalLinkMessagePrefix marks a raw WebView message that hands an HTTP(S)
+// URL to the system browser (see externalLinkBridgeJS).
+const externalLinkMessagePrefix = "dsh-desktop:open:"
+
+// handleRawMessage receives messages from page scripts that are not part of
+// the Wails runtime. The dsh page is served by the dsh HTTP server rather than
+// the asset server, so it has no runtime bridge; it reaches the shell through
+// WKWebView's "external" message handler instead. Only the external-link
+// hand-off is understood here; anything else is ignored.
+func handleRawMessage(_ application.Window, message string, _ *application.OriginInfo) {
+	target := strings.TrimPrefix(message, externalLinkMessagePrefix)
+	if target == message {
+		return
+	}
+	u, err := url.Parse(target)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		log.Printf("[desktop] external link rejected: %q", target)
+		return
+	}
+	if err := application.Get().Browser.OpenURL(u.String()); err != nil {
+		log.Printf("[desktop] open external link: %v", err)
+		return
+	}
+	// Log the host only: a dsh URL can carry a one-time token.
+	log.Printf("[desktop] external link opened in the system browser: %s", u.Host)
+}
+
 func main() {
 	setupLogging()
 	augmentPath()
@@ -110,6 +138,11 @@ func main() {
 		Assets: application.AssetOptions{
 			Handler: application.BundledAssetFileServer(frontendAssets),
 		},
+		// The dsh page is not served by the asset server, so it has no Wails
+		// runtime; page scripts reach the shell through WKWebView's "external"
+		// message handler instead. Only the external-link hand-off installed
+		// by externalLinkBridgeJS is understood.
+		RawMessageHandler: handleRawMessage,
 		// Single instance: a second launch (double-click, Dock, a dsh:// deep
 		// link while already running) is redirected here instead of starting a
 		// second shell fighting over the dsh port. The second instance exits
@@ -162,12 +195,8 @@ func main() {
 	mainMenu.AddRole(application.WindowMenu) // minimise / zoom
 	app.Menu.SetApplicationMenu(mainMenu)
 
-	// The window starts on the local splash (served by the embedded asset
-	// server). Once the dsh child prints its URL, the splash page's inline
-	// script navigates the whole window to dsh via window.location.replace —
-	// page-script navigation to an http:// origin is normal browser semantics
-	// that WKWebView honours (unlike v3's runtime SetURL, which cannot leave
-	// the wails:// origin).
+	// Start on the embedded splash. ServiceStartup loads the authenticated
+	// dsh URL through the native WebView once the child is ready.
 	//
 	// Start state is left normal here; "start maximised" is applied after the
 	// window is actually on screen (see ServiceStartup), because issuing the
@@ -177,12 +206,6 @@ func main() {
 		Width:  1280,
 		Height: 840,
 		URL:    "/",
-	})
-
-	// Diagnostic: log when the WebView finishes a navigation, so we can tell
-	// whether the splash loaded and whether the dsh navigation happened.
-	window.OnWindowEvent(events.Mac.WebViewDidFinishNavigation, func(_ *application.WindowEvent) {
-		log.Printf("[desktop] WebView navigation finished")
 	})
 
 	// The settings panel lives in its OWN window so the main window never
@@ -198,6 +221,18 @@ func main() {
 		window: window,
 	}
 	svc := shellSvc
+
+	// Diagnostic: log when the WebView finishes a navigation, so we can tell
+	// whether the splash loaded and whether the dsh navigation happened. The
+	// same hook re-installs the external link bridge on every new document:
+	// the dsh UI keeps the window.open override after its first load, but a
+	// reload replaces the document.
+	window.OnWindowEvent(events.Mac.WebViewDidFinishNavigation, func(_ *application.WindowEvent) {
+		log.Printf("[desktop] WebView navigation finished")
+		// WebView 可能在导航后才执行旧页面排队的遮罩脚本。
+		window.ExecJS(clearRestartOverlayJS)
+		svc.installExternalLinkBridge()
+	})
 
 	// System tray / menu-bar icon: status, open, settings, restart, update,
 	// quit; closing the window hides to tray so dsh keeps serving.

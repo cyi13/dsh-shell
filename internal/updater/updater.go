@@ -35,11 +35,12 @@ type State struct {
 
 // Updater performs update checks and installations.
 type Updater struct {
-	mu      sync.Mutex
-	state   State
-	home    string // DSH_HOME (to locate the web profile)
-	channel string // "stable" or "alpha" (default alpha)
-	onState func(State)
+	mu         sync.Mutex
+	state      State
+	home       string // DSH_HOME (to locate the web profile)
+	channel    string // "stable" or "alpha" (default alpha)
+	postUpdate string // 更新成功后、重启 dsh 前执行的用户脚本（可为空）
+	onState    func(State)
 }
 
 // New creates an Updater. home is DSH_HOME; the web profile is expected at
@@ -58,6 +59,15 @@ func (u *Updater) SetChannel(ch string) {
 	} else {
 		u.channel = "alpha"
 	}
+}
+
+// SetPostUpdateScript 设置更新后脚本。该脚本在 dsh 内核安装与 profile 刷新
+// 成功后、重启 dsh 之前执行，用于重新打上会被 `npm install -g` 覆盖的本地补丁。
+// 传入空字符串表示关闭。
+func (u *Updater) SetPostUpdateScript(script string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.postUpdate = strings.TrimSpace(script)
 }
 
 // StateSnapshot returns a copy of the current state.
@@ -334,6 +344,11 @@ func (u *Updater) Install(ctx context.Context) error {
 		}
 	}
 
+	// 重新打本地补丁：必须在 Preflight/重启之前完成，这样被校验和启动的
+	// 就是打过补丁的文件。pnpm update 失败也照常执行，因为覆盖补丁的是
+	// 上一步的 npm install -g。
+	u.runPostUpdate(ctx)
+
 	// Refresh local state after install.
 	u.mu.Lock()
 	u.state.CurrentVersion = u.CurrentVersion()
@@ -346,6 +361,49 @@ func (u *Updater) Install(ctx context.Context) error {
 	})
 	u.mu.Unlock()
 	return nil
+}
+
+// runPostUpdate 执行用户配置的更新后脚本。脚本由用户自己填写，可能包含管道、
+// 重定向或多条语句，语义上就是一条 shell 命令，因此只能交给 shell 解释，不能
+// 拆成 argv。工作目录固定为 DSH_HOME，输出写入更新日志。失败只记录错误、不阻断
+// 重启流程，因为内核与插件本身已经更新成功。
+func (u *Updater) runPostUpdate(ctx context.Context) {
+	u.mu.Lock()
+	script := u.postUpdate
+	u.mu.Unlock()
+	if script == "" {
+		return
+	}
+
+	u.logLine("running post-update script: " + script)
+
+	// 脚本可能耗时较长（例如重新构建插件），给足超时但避免永久挂住更新流程。
+	runCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(runCtx, "cmd", "/C", script)
+	} else {
+		cmd = exec.CommandContext(runCtx, "sh", "-c", script)
+	}
+	if u.home != "" {
+		cmd.Dir = u.home
+	}
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+
+	if err := cmd.Run(); err != nil {
+		msg := fmt.Sprintf("post-update script failed: %v\n%s", err, strings.TrimSpace(out.String()))
+		u.logLine(msg)
+		u.mu.Lock()
+		u.state.LastError = msg
+		u.updateLocked(func(s *State) { s.LastError = msg })
+		u.mu.Unlock()
+		return
+	}
+	u.logLine("post-update script ok: " + strings.TrimSpace(out.String()))
 }
 
 func (u *Updater) webProfileDir() string {

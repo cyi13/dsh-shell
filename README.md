@@ -50,9 +50,9 @@ dsh-desktop/
 │   ├── index.html          # splash / 设置面板
 │   └── bindings/           # `wails3 generate bindings` 产物（勿手编）
 ├── build/
-│   ├── appicon.png         # 应用图标（来自 dsh-shell.png）
+│   ├── appicon.png         # 应用图标（桌面版鲸鱼的青绿色版本）
 │   ├── tray.png            # 托盘小图标（22×22）
-│   ├── darwin/icon.icns    # macOS 打包图标（`wails3 generate icons`）
+│   ├── darwin/icon.icns    # macOS 打包图标（由 appicon.png 生成）
 │   └── windows/icon.ico    # Windows 打包图标
 └── go.mod / go.sum
 ```
@@ -71,7 +71,7 @@ dsh-desktop/
 - **同步 URL 到 VS Code（设置开关，默认关）**：dsh 就绪时把当前 URL（含 token 则带 token）写进 VS Code 用户设置 `dshSessions.baseUrl`（dsh-sessions 扩展会自动热更新侧栏，免去每次重启手动粘贴）。仅在**装了该扩展 + 设置里已存在该键**时才写；settings.json 按注释保留逐字节修改并原子写回。
 - **设置面板（可编辑）**：托盘"设置面板"进入 splash（`/?settings=1`）；除状态/操作外，可配置 **端口 / DSH_HOME / dsh 路径 / 更新通道 / 自动检查** 并保存：端口或路径变化会平滑重启 dsh（窗口不关），通道变化立即按新通道检查。
 - **启动兼容（GUI/launchd）**：`augmentPath()` 补全 PATH（GUI 启动不继承 shell PATH）；`cmd.Dir` 清理被 LaunchServices 打乱的 PWD；`pty.Start` 给 dsh 分配伪终端（无 TTY 的 launchd 场景 dsh 会卡死）。
-- **主窗口**：splash 启动 → 解析 dsh URL 后**页面脚本 `location.replace` 导航**到 dsh（v3 运行时 SetURL 无法可靠跨到 http origin）；Go 侧 ExecJS 立即导航 + 1.5s 兜底（兜底只在未到达时补一次，不会二次刷新）。
+- **主窗口**：splash 启动 → 解析 dsh URL 后通过原生 WebView 导航，保留 dsh 的启动 token 和会话 Cookie 认证；不从 splash 发起跨站脚本导航。
 - **更新完成提示**：安装更新完成后弹原生对话框（成功：版本 + 已平滑重启；失败：错误信息）。
 - **设置面板**：托盘"设置面板"进入 splash（`/?settings=1`），可停留查看状态/触发操作（首次启动才自动跳 dsh）。
 - **诊断日志**：`~/Library/Logs/dsh-desktop.log` 记录启动全流程（open 启动也能排查）。

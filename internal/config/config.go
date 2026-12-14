@@ -51,6 +51,13 @@ type Config struct {
 	// the extension is installed and the user already has that key. Default
 	// off; opt-in.
 	SyncVscodeURL bool `json:"syncVscodeURL"`
+
+	// PostUpdateScript is an optional shell command run after a dsh update
+	// (kernel install + profile refresh) succeeds, but BEFORE the shell
+	// preflights and restarts dsh. It exists to re-apply local patches to
+	// files that `npm install -g` overwrites — e.g. patched files under the
+	// global @deepseek-ai/dsh package. Empty disables the hook.
+	PostUpdateScript string `json:"postUpdateScript,omitempty"`
 }
 
 // Default returns the default configuration.

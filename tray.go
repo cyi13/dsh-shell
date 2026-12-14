@@ -48,6 +48,15 @@ func setupTray(app *application.App, window application.Window, svc *ShellServic
 			m.Add("打开 dsh 界面").OnClick(func(*application.Context) {
 				svc.ShowDsh()
 			})
+			m.Add("重新加载 dsh 界面").SetEnabled(status.Running).OnClick(func(*application.Context) {
+				// 点击时重新取地址，避免重启后沿用菜单创建时的旧认证信息。
+				current := svc.proc.StatusSnapshot()
+				if current.Running && current.URL != "" {
+					svc.loadDshUI(current.URL)
+					window.Show()
+					window.Focus()
+				}
+			})
 		}
 		m.Add("设置面板").OnClick(func(*application.Context) {
 			// The settings panel is a separate window: show it without touching
