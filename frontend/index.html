@@ -46,7 +46,7 @@
         </section>
         <section class="panel summary" aria-labelledby="updatesTitle">
           <div class="section-header">
-            <h2 id="updatesTitle">软件更新</h2>
+            <h2 id="updatesTitle">dsh 内核更新</h2>
             <span id="updateStatus" class="badge" data-tone="neutral" role="status">未检查</span>
           </div>
           <dl class="metrics">
@@ -63,6 +63,24 @@
           </details>
         </section>
       </div>
+
+      <section class="panel summary shell-update-panel" aria-labelledby="shellUpdatesTitle">
+        <div class="section-header">
+          <h2 id="shellUpdatesTitle">DshShell 桌面端</h2>
+          <span id="shellUpdateStatus" class="badge" data-tone="neutral" role="status">未检查</span>
+        </div>
+        <dl class="metrics inline-metrics">
+          <div><dt>当前版本</dt><dd id="shellVersion">—</dd></div>
+          <div><dt>最新版本</dt><dd id="shellLatest">—</dd></div>
+          <div><dt>上次检查</dt><dd id="shellLastCheck" class="meta">—</dd></div>
+        </dl>
+        <div class="actions">
+          <button id="btnShellCheck" type="button" disabled>检查更新</button>
+          <button id="btnShellInstall" class="tinted" type="button" hidden disabled>下载并更新</button>
+          <button id="btnShellRelease" type="button" hidden>发布说明 <span aria-hidden="true">↗</span></button>
+        </div>
+        <p id="shellUpdateMsg" class="feedback" role="status" hidden></p>
+      </section>
 
       <form id="configForm">
         <section class="panel config-section" aria-labelledby="connectionTitle">

@@ -100,6 +100,24 @@ func setupTray(app *application.App, window application.Window, svc *ShellServic
 				}
 			})
 		}
+		if svc.shellUpdater != nil {
+			su := svc.shellUpdater.StateSnapshot()
+			if su.Downloading {
+				m.Add("正在下载 DshShell (" + itoa(su.Progress) + "%)…").SetEnabled(false)
+			} else if su.Installing {
+				m.Add("正在安装 DshShell 更新…").SetEnabled(false)
+			} else if su.UpdateAvailable {
+				label := "更新 DshShell (v" + su.LatestVersion + ")"
+				if su.ReadyToInstall {
+					label = "重启更新 DshShell (v" + su.LatestVersion + ")"
+				}
+				m.Add(label).OnClick(func(*application.Context) {
+					if err := svc.InstallShellUpdate(); err != nil {
+						log.Printf("[tray] install shell update: %v", err)
+					}
+				})
+			}
+		}
 		m.AddSeparator()
 		m.Add("退出").OnClick(func(*application.Context) {
 			app.Quit()
@@ -128,6 +146,14 @@ func setupTray(app *application.App, window application.Window, svc *ShellServic
 		}()
 	}
 	svc.onUpdateState = func() {
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			application.InvokeSync(func() {
+				tray.SetMenu(buildMenu())
+			})
+		}()
+	}
+	svc.onShellUpdateState = func() {
 		go func() {
 			time.Sleep(300 * time.Millisecond)
 			application.InvokeSync(func() {

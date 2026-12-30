@@ -1,8 +1,8 @@
 name: release
 
 # 打 tag（如 v0.1.0）时自动构建并发布到 GitHub Releases。
-#   - macOS：组装 DshShell.app 并生成 DshShell-<version>-macos.dmg
-#   - Windows：直接发布 DshShell-<version>-windows-amd64.exe
+#   - macOS：组装 DshShell.app，产出手动安装包 .dmg 与自更新包 -macos-arm64.zip（含 .sha256）
+#   - Windows：直接发布 DshShell-<version>-windows-amd64.exe（含 .sha256）
 #
 # 注意：产物均【未签名/未公证】。GitHub runner 上没有 Apple Developer 凭据
 # （Windows 也未接代码签名），所以：
@@ -59,22 +59,32 @@ jobs:
           codesign --force --deep --sign - "$APP"
           echo "bundle 组装完成"
 
-      - name: 生成 .dmg 镜像（含 Applications 快捷方式）
+      - name: 生成 .dmg 镜像与自更新 .zip（含 SHA256）
         run: |
+          VER="${{ steps.ver.outputs.version }}"
           STAGE="bin/dmg-stage"
-          DMG="bin/DshShell-${{ steps.ver.outputs.version }}-macos.dmg"
-          rm -rf "$STAGE" "$DMG"
+          DMG="bin/DshShell-${VER}-macos.dmg"
+          ZIP="bin/DshShell-${VER}-macos-arm64.zip"
+          rm -rf "$STAGE" "$DMG" "$ZIP" "${ZIP}.sha256"
           mkdir -p "$STAGE"
           ditto bin/DshShell.app "$STAGE/DshShell.app"
           ln -s /Applications "$STAGE/Applications"
           hdiutil create -volname "DshShell" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
           rm -rf "$STAGE"
-          ls -lh "$DMG"
+          (
+            cd bin
+            ditto -c -k --keepParent DshShell.app "DshShell-${VER}-macos-arm64.zip"
+            shasum -a 256 "DshShell-${VER}-macos-arm64.zip" > "DshShell-${VER}-macos-arm64.zip.sha256"
+          )
+          ls -lh "$DMG" "$ZIP" "${ZIP}.sha256"
 
       - name: 创建 GitHub Release 并上传（macOS）
         uses: softprops/action-gh-release@v2
         with:
-          files: bin/DshShell-${{ steps.ver.outputs.version }}-macos.dmg
+          files: |
+            bin/DshShell-${{ steps.ver.outputs.version }}-macos.dmg
+            bin/DshShell-${{ steps.ver.outputs.version }}-macos-arm64.zip
+            bin/DshShell-${{ steps.ver.outputs.version }}-macos-arm64.zip.sha256
           generate_release_notes: true
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
@@ -103,18 +113,26 @@ jobs:
         run: |
           go test ./internal/dshproc/ ./internal/updater/
 
-      - name: 生产构建（注入版本号）
+      - name: 生产构建（注入版本号与 SHA256）
         shell: bash
         run: |
+          VER="${{ steps.ver.outputs.version }}"
+          EXE="DshShell-${VER}-windows-amd64.exe"
           go build -tags production -trimpath -buildvcs=false \
-            -ldflags="-w -s -X main.version=${{ steps.ver.outputs.version }}" \
-            -o "bin/DshShell-${{ steps.ver.outputs.version }}-windows-amd64.exe" .
-          ls -lh "bin/DshShell-${{ steps.ver.outputs.version }}-windows-amd64.exe"
+            -ldflags="-w -s -X main.version=${VER}" \
+            -o "bin/${EXE}" .
+          (
+            cd bin
+            sha256sum "${EXE}" > "${EXE}.sha256"
+          )
+          ls -lh "bin/${EXE}" "bin/${EXE}.sha256"
 
       - name: 创建 GitHub Release 并上传（Windows）
         uses: softprops/action-gh-release@v2
         with:
-          files: bin/DshShell-${{ steps.ver.outputs.version }}-windows-amd64.exe
+          files: |
+            bin/DshShell-${{ steps.ver.outputs.version }}-windows-amd64.exe
+            bin/DshShell-${{ steps.ver.outputs.version }}-windows-amd64.exe.sha256
           generate_release_notes: true
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}

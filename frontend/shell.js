@@ -14,6 +14,8 @@ const M = {
   RestartDsh: 2831811313,
   CheckUpdate: 3586644892,
   InstallUpdate: 3957093619,
+  CheckShellUpdate: 155555368,
+  InstallShellUpdate: 3500678637,
   OpenInBrowser: 4117313204,
   SaveConfig: 1910403504,
   VscodeDshSessionsDetected: 3397065383,
@@ -80,9 +82,53 @@ function render() {
   const details = [upd.lastError, ...(upd.log || []).slice(-8)].filter(Boolean).join("\n");
   $("updateDetails").hidden = details === "";
   setText("log", redact(details));
+  renderShellUpdate();
   if (!baseline && state.config) populateForm(state.config);
   renderRemote();
   updateSaveButton();
+}
+
+function renderShellUpdate() {
+  const su = state.shellUpdate || {};
+  const curVer = su.currentVersion || state.version || "";
+  setText("shellVersion", curVer ? `v${curVer.replace(/^v/, "")}` : "—");
+  setText("shellLatest", su.latestVersion ? `v${su.latestVersion.replace(/^v/, "")}` : "—");
+  const lastCheck = Date.parse(su.lastCheck);
+  const hasChecked = Number.isFinite(lastCheck) && lastCheck > 0;
+  setText("shellLastCheck", hasChecked ? formatCheck.format(lastCheck) : "—");
+
+  const checking = action === "CheckShellUpdate" || Boolean(su.checking);
+  const downloading = Boolean(su.downloading);
+  const installing = action === "InstallShellUpdate" || Boolean(su.installing);
+  const ready = Boolean(su.readyToInstall);
+
+  const [status, tone] = installing ? ["安装中", "pending"]
+    : downloading ? [`下载中 ${su.progress || 0}%`, "pending"]
+    : checking ? ["检查中", "pending"]
+    : su.lastError ? ["更新出错", "error"]
+    : ready ? ["待重启更新", "good"]
+    : su.updateAvailable ? ["有新版本", "good"]
+    : su.manualOnly ? ["需手动更新", "good"]
+    : hasChecked ? ["已是最新", "neutral"] : ["未检查", "neutral"];
+  setBadge("shellUpdateStatus", status, tone);
+
+  const busy = Boolean(action) || checking || downloading || installing || saving;
+  $("btnShellCheck").disabled = busy;
+  setText("btnShellCheck", checking ? "检查中…" : "检查更新");
+
+  const showInstall = Boolean(su.updateAvailable || downloading || installing || ready);
+  $("btnShellInstall").hidden = !showInstall;
+  $("btnShellInstall").disabled = busy || Boolean(state.update?.installing);
+  setText("btnShellInstall", installing ? "安装中…"
+    : downloading ? `下载中 ${su.progress || 0}%…`
+    : ready ? "重启并更新" : "下载并更新");
+
+  $("btnShellRelease").hidden = !su.releaseUrl;
+  $("shellUpdateMsg").hidden = !su.lastError;
+  if (su.lastError) {
+    $("shellUpdateMsg").dataset.tone = "error";
+    setText("shellUpdateMsg", redact(su.lastError));
+  }
 }
 
 async function refresh() {
@@ -268,6 +314,12 @@ if (isSettings) {
   $("btnRestart").addEventListener("click", () => runAction("RestartDsh", "重启失败，请检查应用日志。"));
   $("btnCheck").addEventListener("click", () => runAction("CheckUpdate", "无法开始检查更新。"));
   $("btnInstall").addEventListener("click", () => runAction("InstallUpdate", "无法开始安装更新。"));
+  $("btnShellCheck").addEventListener("click", () => runAction("CheckShellUpdate", "无法检查桌面端更新。"));
+  $("btnShellInstall").addEventListener("click", () => runAction("InstallShellUpdate", "无法开始下载桌面端更新。"));
+  $("btnShellRelease").addEventListener("click", () => {
+    const url = state?.shellUpdate?.releaseUrl;
+    if (url) void Browser.OpenURL(url);
+  });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") Events.Emit("settings:close");
   });

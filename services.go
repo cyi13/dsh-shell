@@ -15,6 +15,7 @@ import (
 
 	"github.com/cyi13/dsh-shell/internal/config"
 	"github.com/cyi13/dsh-shell/internal/dshproc"
+	"github.com/cyi13/dsh-shell/internal/shellupdater"
 	"github.com/cyi13/dsh-shell/internal/updater"
 )
 
@@ -97,17 +98,19 @@ const externalLinkBridgeJS = `(function(){
 // ShellService is bound to the frontend: it exposes dsh lifecycle, update
 // management, and configuration to the settings UI.
 type ShellService struct {
-	remote   remoteManager
-	app      *application.App
-	cfg      config.Config
-	proc     *dshproc.Manager
-	updater  *updater.Updater
-	window   application.Window // main window: splash -> dsh UI (never leaves dsh once there)
-	settings application.Window // settings window: created on demand, destroyed on close (never left hidden)
+	remote       remoteManager
+	app          *application.App
+	cfg          config.Config
+	proc         *dshproc.Manager
+	updater      *updater.Updater
+	shellUpdater *shellupdater.Updater
+	window       application.Window // main window: splash -> dsh UI (never leaves dsh once there)
+	settings     application.Window // settings window: created on demand, destroyed on close (never left hidden)
 
 	// Hooks wired by the tray (not part of the public bind).
-	onProcState   func(st dshproc.Status)
-	onUpdateState func()
+	onProcState        func(st dshproc.Status)
+	onUpdateState      func()
+	onShellUpdateState func()
 
 	// closeToTray is the live value of Config.CloseToTray (kept in an atomic so
 	// the window-close hook can read it without racing SaveConfig). When true,
@@ -202,6 +205,11 @@ func (s *ShellService) startAutoUpdateCheck() {
 				if err := s.updater.Check(context.Background()); err != nil {
 					log.Printf("[desktop] periodic auto update check: %v", err)
 				}
+				if s.shellUpdater != nil {
+					if err := s.shellUpdater.Check(context.Background()); err != nil {
+						log.Printf("[desktop] periodic shell update check: %v", err)
+					}
+				}
 			}
 		}
 	}()
@@ -284,6 +292,12 @@ func (s *ShellService) ServiceStartup(ctx context.Context, _ application.Service
 			s.onUpdateState()
 		}
 	})
+	s.shellUpdater = shellupdater.New(version, func(_ shellupdater.State) {
+		if s.onShellUpdateState != nil {
+			s.onShellUpdateState()
+		}
+	})
+	s.shellUpdater.CleanupOldArtifacts()
 	// Apply the configured update channel (alpha by default).
 	if s.cfg.Channel == "stable" {
 		s.updater.SetChannel("stable")
@@ -300,6 +314,11 @@ func (s *ShellService) ServiceStartup(ctx context.Context, _ application.Service
 		go func() {
 			if err := s.updater.Check(ctx); err != nil {
 				log.Printf("[desktop] auto update check: %v", err)
+			}
+		}()
+		go func() {
+			if err := s.shellUpdater.Check(ctx); err != nil {
+				log.Printf("[desktop] auto shell update check: %v", err)
 			}
 		}()
 	}
@@ -372,22 +391,28 @@ func (s *ShellService) ServiceShutdown() error {
 var version = "0.1.0"
 
 type Status struct {
-	AwakeStatus  string         `json:"awakeStatus"`
-	RemoteStatus string         `json:"remoteStatus"`
-	Dsh          dshproc.Status `json:"dsh"`
-	Update       updater.State  `json:"update"`
-	Config       config.Config  `json:"config"`
-	Version      string         `json:"version"`
+	AwakeStatus  string             `json:"awakeStatus"`
+	RemoteStatus string             `json:"remoteStatus"`
+	Dsh          dshproc.Status     `json:"dsh"`
+	Update       updater.State      `json:"update"`
+	ShellUpdate  shellupdater.State `json:"shellUpdate"`
+	Config       config.Config      `json:"config"`
+	Version      string             `json:"version"`
 }
 
 // GetStatus returns the current aggregate status.
 func (s *ShellService) GetStatus() Status {
 	remote, _ := s.remote.status.Load().(string)
+	var shellUpd shellupdater.State
+	if s.shellUpdater != nil {
+		shellUpd = s.shellUpdater.StateSnapshot()
+	}
 	return Status{
 		RemoteStatus: remote,
 		AwakeStatus:  awakeStatus(),
 		Dsh:          s.proc.StatusSnapshot(),
 		Update:       s.updater.StateSnapshot(),
+		ShellUpdate:  shellUpd,
 		Config:       s.cfg,
 		Version:      version,
 	}
@@ -572,6 +597,58 @@ func (s *ShellService) CheckUpdate() error {
 		if err := s.updater.Check(ctx); err != nil {
 			log.Printf("[desktop] update check: %v", err)
 		}
+	}()
+	return nil
+}
+
+// CheckShellUpdate 异步检查 GitHub Releases 上 DshShell 桌面端最新版本。
+func (s *ShellService) CheckShellUpdate() error {
+	if s.shellUpdater == nil {
+		return errors.New("shell updater not initialized")
+	}
+	ctx := context.Background()
+	go func() {
+		if err := s.shellUpdater.Check(ctx); err != nil {
+			log.Printf("[desktop] shell update check: %v", err)
+		}
+	}()
+	return nil
+}
+
+// InstallShellUpdate 异步下载并校验桌面端更新包，完成后弹窗请用户确认再重启替换，
+// 下载期间不打断进行中的会话。
+func (s *ShellService) InstallShellUpdate() error {
+	if s.shellUpdater == nil {
+		return errors.New("shell updater not initialized")
+	}
+	ctx := context.Background()
+	go func() {
+		pkgPath, err := s.shellUpdater.Download(ctx)
+		if err != nil {
+			log.Printf("[desktop] shell update download: %v", err)
+			s.notifyDialog("DshShell 更新下载失败", err.Error(), true)
+			return
+		}
+		latest := s.shellUpdater.StateSnapshot().LatestVersion
+		msg := "DshShell v" + latest + " 已下载并完成 SHA256 校验。\n\n" +
+			"安装更新将重启 DshShell 和本地 dsh 服务，是否立即安装？\n" +
+			"（选「取消」会保留已下载的安装包，稍后可随时再次点击重启安装。）"
+		s.confirmDialog("安装 DshShell 更新", msg, func() {
+			if !s.beginRestartFlow() {
+				log.Printf("[desktop] restart/update already in progress, ignoring shell install")
+				return
+			}
+			if err := s.shellUpdater.InstallAndScheduleRestart(pkgPath); err != nil {
+				s.endRestartFlow()
+				log.Printf("[desktop] shell update install: %v", err)
+				s.notifyDialog("DshShell 更新失败", err.Error(), true)
+				return
+			}
+			log.Printf("[desktop] shell updated to v%s, quitting to restart", latest)
+			if s.app != nil {
+				go s.app.Quit()
+			}
+		})
 	}()
 	return nil
 }
