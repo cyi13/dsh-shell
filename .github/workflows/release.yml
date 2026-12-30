@@ -1,8 +1,8 @@
 name: release
 
 # 打 tag（如 v0.1.0）时自动构建并发布到 GitHub Releases。
-#   - macOS：组装 DshShell.app 打 zip
-#   - Windows：构建 DshShell.exe 打 zip
+#   - macOS：组装 DshShell.app 并生成 DshShell-<version>-macos.dmg
+#   - Windows：直接发布 DshShell-<version>-windows-amd64.exe
 #
 # 注意：产物均【未签名/未公证】。GitHub runner 上没有 Apple Developer 凭据
 # （Windows 也未接代码签名），所以：
@@ -59,16 +59,22 @@ jobs:
           codesign --force --deep --sign - "$APP"
           echo "bundle 组装完成"
 
-      - name: 打 zip（macOS 分发标准格式）
+      - name: 生成 .dmg 镜像（含 Applications 快捷方式）
         run: |
-          cd bin
-          ditto -c -k --keepParent DshShell.app "DshShell-${{ steps.ver.outputs.version }}-macos.zip"
-          ls -la
+          STAGE="bin/dmg-stage"
+          DMG="bin/DshShell-${{ steps.ver.outputs.version }}-macos.dmg"
+          rm -rf "$STAGE" "$DMG"
+          mkdir -p "$STAGE"
+          ditto bin/DshShell.app "$STAGE/DshShell.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "DshShell" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          rm -rf "$STAGE"
+          ls -lh "$DMG"
 
       - name: 创建 GitHub Release 并上传（macOS）
         uses: softprops/action-gh-release@v2
         with:
-          files: bin/DshShell-${{ steps.ver.outputs.version }}-macos.zip
+          files: bin/DshShell-${{ steps.ver.outputs.version }}-macos.dmg
           generate_release_notes: true
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
@@ -102,19 +108,13 @@ jobs:
         run: |
           go build -tags production -trimpath -buildvcs=false \
             -ldflags="-w -s -X main.version=${{ steps.ver.outputs.version }}" \
-            -o bin/DshShell.exe .
-
-      - name: 打 zip（Windows 分发包）
-        shell: bash
-        run: |
-          cd bin
-          powershell -Command "Compress-Archive -Path DshShell.exe -DestinationPath 'DshShell-${{ steps.ver.outputs.version }}-windows-amd64.zip' -Force"
-          ls -la
+            -o "bin/DshShell-${{ steps.ver.outputs.version }}-windows-amd64.exe" .
+          ls -lh "bin/DshShell-${{ steps.ver.outputs.version }}-windows-amd64.exe"
 
       - name: 创建 GitHub Release 并上传（Windows）
         uses: softprops/action-gh-release@v2
         with:
-          files: bin/DshShell-${{ steps.ver.outputs.version }}-windows-amd64.zip
+          files: bin/DshShell-${{ steps.ver.outputs.version }}-windows-amd64.exe
           generate_release_notes: true
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
