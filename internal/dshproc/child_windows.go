@@ -3,51 +3,88 @@
 package dshproc
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
-// spawnDsh starts cmd and returns a merged stdout+stderr stream to scan for
-// the ready URL. Windows has no pseudo-terminals (creack/pty returns
-// ErrUnsupported), but dsh does not need one there: the no-TTY hang is a
-// macOS/launchd quirk. We merge both streams through an os.Pipe so the URL is
-// found whichever stream dsh prints it to.
-//
-// npm-installed global bins are .cmd shims on Windows, and CreateProcess
-// cannot execute a .cmd directly — so those are wrapped in `cmd /C`.
+// spawnDsh 在 Windows 上以独立进程组与日志文件启动 dsh：
+// 1. npm 全局安装的 dsh 为 .cmd shim，需通过 cmd /C 启动；
+// 2. stdout/stderr 写入独立日志文件（而非 pipe），旧壳热升级退出时不会因管道关闭中断 dsh。
 func spawnDsh(cmd *exec.Cmd) (*dshChild, error) {
-	// Wrap .cmd/.bat shims (e.g. dsh.cmd from `npm i -g`) via cmd /C.
 	if ext := strings.ToLower(filepath.Ext(cmd.Path)); ext == ".cmd" || ext == ".bat" {
 		shim := cmd.Path
-		inner := cmd.Args[1:] // drop the shim path itself
+		inner := cmd.Args[1:]
 		wrapped := exec.Command("cmd", append([]string{"/C", shim}, inner...)...)
 		wrapped.Env = cmd.Env
 		wrapped.Dir = cmd.Dir
 		cmd = wrapped
 	}
 
-	r, w, err := os.Pipe()
+	logFile, logPath, err := createChildLogFile()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create dsh log file: %w", err)
 	}
-	cmd.Stdout = w
-	cmd.Stderr = w
+	reader, err := newFileTailReader(logPath)
+	if err != nil {
+		_ = logFile.Close()
+		_ = os.Remove(logPath)
+		return nil, fmt.Errorf("open dsh log reader: %w", err)
+	}
+
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
+	}
+
 	if err := cmd.Start(); err != nil {
-		_ = r.Close()
-		_ = w.Close()
+		reader.Close()
+		_ = logFile.Close()
+		_ = os.Remove(logPath)
 		return nil, err
 	}
-	// The scanner must hit EOF when the child exits: close the parent's write
-	// end. Keep the read end so a late drain can still be attempted.
-	child := &dshChild{
-		cmd: cmd,
-		out: r,
-		closeOut: func() {
-			_ = w.Close()
-			_ = r.Close()
-		},
+	_ = logFile.Close()
+
+	return &dshChild{
+		cmd:       cmd,
+		out:       reader,
+		logPath:   logPath,
+		closeOut:  reader.Close,
+		removeLog: func() { _ = os.Remove(logPath) },
+	}, nil
+}
+
+const (
+	winProcessQueryLimitedInfo = 0x1000
+	winStillActive             = 259
+)
+
+func processAlive(pid int) bool {
+	if pid <= 0 {
+		return false
 	}
-	return child, nil
+	h, err := syscall.OpenProcess(winProcessQueryLimitedInfo, false, uint32(pid))
+	if err != nil {
+		return false
+	}
+	defer syscall.CloseHandle(h)
+	var code uint32
+	if err := syscall.GetExitCodeProcess(h, &code); err != nil {
+		return false
+	}
+	return code == winStillActive
+}
+
+func killProcess(pid int) {
+	if pid <= 0 {
+		return
+	}
+	if p, err := os.FindProcess(pid); err == nil {
+		_ = p.Kill()
+	}
 }

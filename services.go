@@ -232,11 +232,17 @@ func (s *ShellService) ServiceStartup(ctx context.Context, _ application.Service
 		})
 	}
 
-	// Port conflict handling: if the preferred port is taken (by the existing
-	// browser GUI, another dsh, etc.) pick a free one so the shell still works.
-	port, changed := resolvePort(s.cfg.Port)
-	if changed {
-		log.Printf("[desktop] port %d in use, using %d instead", s.cfg.Port, port)
+	// 热升级重启时优先尝试接管旧壳移交的运行中 dsh，不提前调用 resolvePort 以免因原端口占用而改用随机端口。
+	handoff, hasHandoff := consumeHandoff()
+	port := s.cfg.Port
+	if hasHandoff && handoff.Port > 0 {
+		port = handoff.Port
+	} else {
+		var changed bool
+		port, changed = resolvePort(s.cfg.Port)
+		if changed {
+			log.Printf("[desktop] port %d in use, using %d instead", s.cfg.Port, port)
+		}
 	}
 
 	s.remote.cfg = s.cfg.Remote
@@ -305,8 +311,22 @@ func (s *ShellService) ServiceStartup(ctx context.Context, _ application.Service
 	// 更新后脚本：内核被 npm install -g 覆盖后重新打本地补丁。
 	s.updater.SetPostUpdateScript(s.cfg.PostUpdateScript)
 
-	if err := s.proc.Start(); err != nil {
-		log.Printf("[desktop] start dsh: %v", err)
+	attached := false
+	if hasHandoff {
+		attached = s.proc.Attach(handoff)
+		if !attached {
+			// 交接已过期或原进程已退出，回退到正常选端口与冷启动。
+			p, changed := resolvePort(s.cfg.Port)
+			if changed {
+				log.Printf("[desktop] port %d in use, using %d instead", s.cfg.Port, p)
+			}
+			s.proc.SetConfig(s.cfg.DshBin, s.cfg.HomeDir, p, s.cfg.Args())
+		}
+	}
+	if !attached {
+		if err := s.proc.Start(); err != nil {
+			log.Printf("[desktop] start dsh: %v", err)
+		}
 	}
 	// Check once at startup, then keep checking on the configured interval
 	// (UpdateIntervalHours, default 6h) while the app runs.
@@ -631,8 +651,8 @@ func (s *ShellService) InstallShellUpdate() error {
 		}
 		latest := s.shellUpdater.StateSnapshot().LatestVersion
 		msg := "DshShell v" + latest + " 已下载并完成 SHA256 校验。\n\n" +
-			"安装更新将重启 DshShell 和本地 dsh 服务，是否立即安装？\n" +
-			"（选「取消」会保留已下载的安装包，稍后可随时再次点击重启安装。）"
+			"将热切换重启桌面端，本地 dsh 服务与进行中的会话保持运行不中断，是否立即切换？\n" +
+			"（选「取消」会保留已下载的安装包，稍后可随时再次点击切换。）"
 		s.confirmDialog("安装 DshShell 更新", msg, func() {
 			if !s.beginRestartFlow() {
 				log.Printf("[desktop] restart/update already in progress, ignoring shell install")
@@ -643,6 +663,13 @@ func (s *ShellService) InstallShellUpdate() error {
 				log.Printf("[desktop] shell update install: %v", err)
 				s.notifyDialog("DshShell 更新失败", err.Error(), true)
 				return
+			}
+			if s.proc != nil {
+				if h, ok := s.proc.Detach(); ok {
+					if err := saveHandoff(h); err != nil {
+						log.Printf("[desktop] save dsh handoff failed: %v", err)
+					}
+				}
 			}
 			log.Printf("[desktop] shell updated to v%s, quitting to restart", latest)
 			if s.app != nil {

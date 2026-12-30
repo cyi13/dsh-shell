@@ -232,3 +232,82 @@ exit 1
 		t.Fatal("Preflight should fail when dsh cannot boot")
 	}
 }
+
+// TestDetachAndAttachHandoff 验证热升级交接：旧 Manager Detach 后不杀进程且保留日志，
+// 新 Manager Attach 能直接接管同一 PID 与 URL，最终 Stop 能精准终止并清理日志文件。
+func TestDetachAndAttachHandoff(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fakeserver.py")
+	content := `#!/usr/bin/env python3
+import socket, time, sys
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(5)
+port = s.getsockname()[1]
+print(f"dsh web: http://127.0.0.1:{port}/?token=handofftok", flush=True)
+time.sleep(30)
+`
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	urlCh1 := make(chan string, 1)
+	m1 := New(script, "", 0, nil,
+		func(u string, _ int) { urlCh1 <- u },
+		func(Status) {}, func(string) {})
+	if err := m1.Start(); err != nil {
+		t.Fatalf("m1.Start: %v", err)
+	}
+	var readyURL string
+	select {
+	case readyURL = <-urlCh1:
+	case <-time.After(5 * time.Second):
+		m1.Cleanup()
+		t.Fatal("timeout waiting for fake server URL")
+	}
+
+	h, ok := m1.Detach()
+	if !ok {
+		m1.Cleanup()
+		t.Fatal("m1.Detach returned false")
+	}
+	// 旧 Manager Cleanup 在 Detach 后必须是 no-op，不能误杀子进程。
+	m1.Cleanup()
+	if !processAlive(h.Pid) {
+		t.Fatalf("detached process pid=%d died after m1.Cleanup", h.Pid)
+	}
+
+	urlCh2 := make(chan string, 1)
+	m2 := New(script, "", h.Port, nil,
+		func(u string, _ int) { urlCh2 <- u },
+		func(Status) {}, func(string) {})
+	if !m2.Attach(h) {
+		killProcess(h.Pid)
+		t.Fatalf("m2.Attach failed for %+v", h)
+	}
+	defer m2.Cleanup()
+
+	select {
+	case gotURL := <-urlCh2:
+		if gotURL != readyURL {
+			t.Fatalf("m2 got url=%q, want %q", gotURL, readyURL)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("m2 did not emit onURL after Attach")
+	}
+
+	st := m2.StatusSnapshot()
+	if !st.Running || st.Pid != h.Pid || st.Port != h.Port {
+		t.Fatalf("unexpected m2 status: %+v", st)
+	}
+
+	m2.Stop()
+	if processAlive(h.Pid) {
+		t.Fatalf("attached process pid=%d still alive after m2.Stop", h.Pid)
+	}
+	if h.LogPath != "" {
+		if _, err := os.Stat(h.LogPath); !os.IsNotExist(err) {
+			t.Fatalf("handoff log file %s should be cleaned up on Stop", h.LogPath)
+		}
+	}
+}

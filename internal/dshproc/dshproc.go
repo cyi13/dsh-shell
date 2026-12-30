@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -17,6 +18,17 @@ import (
 	"sync"
 	"time"
 )
+
+// HandoffState 描述热升级 DshShell 时交接给新进程接管的运行中 dsh 实例。
+type HandoffState struct {
+	Pid       int       `json:"pid"`
+	Port      int       `json:"port"`
+	URL       string    `json:"url"`
+	Bin       string    `json:"bin,omitempty"`
+	Home      string    `json:"home,omitempty"`
+	LogPath   string    `json:"logPath,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+}
 
 // Status describes the current dsh child lifecycle.
 type Status struct {
@@ -39,18 +51,20 @@ type LogFunc func(line string)
 
 // Manager owns the dsh child process.
 type Manager struct {
-	mu       sync.Mutex
-	bin      string
-	home     string
-	port     int
-	extra    []string
-	cmd      *exec.Cmd
-	child    *dshChild // running child: pty master (unix) / merged pipe (windows)
-	url      string
-	running  bool
-	exit     int
-	errMsg   string
-	stopping bool // true when Stop/Cleanup was requested by the user/app
+	mu          sync.Mutex
+	bin         string
+	home        string
+	port        int
+	extra       []string
+	cmd         *exec.Cmd
+	child       *dshChild // running child: detached session + tailed log file
+	attachedPid int       // non-zero when attached to a handed-off dsh process
+	logPath     string
+	url         string
+	running     bool
+	exit        int
+	errMsg      string
+	stopping    bool // true when Stop/Cleanup/Detach was requested by the user/app
 
 	// AutoRestart re-launches dsh if it exits unexpectedly (crash/kill).
 	AutoRestart bool
@@ -66,8 +80,9 @@ type Manager struct {
 	log     LogFunc
 
 	// context cancelled to stop the stdout scanner
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel    context.CancelFunc
+	watchStop chan struct{}
+	done      chan struct{}
 }
 
 // New creates a Manager. bin/home/port/extra come from config; onURL is
@@ -106,6 +121,8 @@ func (m *Manager) snapshotLocked() Status {
 	}
 	if m.cmd != nil && m.cmd.Process != nil {
 		s.Pid = m.cmd.Process.Pid
+	} else if m.attachedPid > 0 {
+		s.Pid = m.attachedPid
 	}
 	return s
 }
@@ -240,19 +257,22 @@ func (m *Manager) Start() error {
 	m.child = child
 	cmd = child.cmd // on Windows spawnDsh may wrap a .cmd shim; the real process is child.cmd
 	m.cmd = cmd
-	stdout := child.out // scan reads the pty master / merged pipe
+	m.attachedPid = 0
+	m.logPath = child.logPath
+	stdout := child.out
 
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	m.done = make(chan struct{})
 	m.running = true
+	m.stopping = false
 	m.exit = 0
 	m.errMsg = ""
 	m.url = ""
 	m.logf("dsh spawned pid=%d args=%v", cmd.Process.Pid, args)
 
 	go m.scan(ctx, stdout)
-	go m.wait(cmd)
+	go m.wait(cmd, child, m.done)
 	m.notifyLocked()
 	return nil
 }
@@ -297,23 +317,28 @@ func (m *Manager) scan(ctx context.Context, stdout io.Reader) {
 }
 
 // wait reaps the process and reports exit.
-func (m *Manager) wait(cmd *exec.Cmd) {
+func (m *Manager) wait(cmd *exec.Cmd, child *dshChild, done chan struct{}) {
 	err := cmd.Wait()
 	m.mu.Lock()
 	restart := false
 	if m.cmd == cmd {
 		m.running = false
-		m.exit = cmd.ProcessState.ExitCode()
+		if cmd.ProcessState != nil {
+			m.exit = cmd.ProcessState.ExitCode()
+		}
 		if err != nil {
 			m.errMsg = err.Error()
 		}
 		m.cmd = nil
 		m.cancel = nil
-		// Close the child's output stream so the scanner goroutine ends.
-		if m.child != nil {
-			m.child.closeOut()
-			m.child = nil
+		m.logPath = ""
+		// Close the child's output stream (draining remaining log lines) and
+		// remove the temporary log file once the process has exited.
+		if child != nil {
+			child.closeOut()
+			child.removeLog()
 		}
+		m.child = nil
 		// Auto-restart on unexpected exit (not a user Stop, not app shutdown).
 		if m.AutoRestart && !m.stopping {
 			restart = true
@@ -322,47 +347,217 @@ func (m *Manager) wait(cmd *exec.Cmd) {
 		m.notifyLocked()
 	}
 	m.mu.Unlock()
-	close(m.done)
+	close(done)
 
 	if restart {
-		// Let the owner show a "restarting…" overlay before the gap, so a live
-		// dsh page never stares at a dead connection. Run on a fresh goroutine
-		// (we are not on the main thread here) and never under m.mu.
-		if m.OnUnexpectedExit != nil {
-			go m.OnUnexpectedExit()
-		}
-		// Back off briefly to avoid a tight crash-restart loop, then relaunch.
-		time.Sleep(2 * time.Second)
-		m.mu.Lock()
-		stillStopping := m.stopping
-		m.mu.Unlock()
-		if !stillStopping {
-			if err := m.Start(); err != nil {
-				m.logf("auto-restart dsh failed: %v", err)
-			}
+		m.handleUnexpectedExit()
+	}
+}
+
+func (m *Manager) handleUnexpectedExit() {
+	// Let the owner show a "restarting…" overlay before the gap, so a live
+	// dsh page never stares at a dead connection. Run on a fresh goroutine
+	// (we are not on the main thread here) and never under m.mu.
+	if m.OnUnexpectedExit != nil {
+		go m.OnUnexpectedExit()
+	}
+	// Back off briefly to avoid a tight crash-restart loop, then relaunch.
+	time.Sleep(2 * time.Second)
+	m.mu.Lock()
+	stillStopping := m.stopping
+	m.mu.Unlock()
+	if !stillStopping {
+		if err := m.Start(); err != nil {
+			m.logf("auto-restart dsh failed: %v", err)
 		}
 	}
 }
 
-// Stop terminates the child and waits for it to exit.
+// Detach 在 DshShell 热升级退出前放弃对当前 dsh 的停止权，保留运行中的进程与日志文件，
+// 返回可供新壳 Attach 接管的交接信息。
+func (m *Manager) Detach() (HandoffState, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.running || m.url == "" || m.port <= 0 {
+		return HandoffState{}, false
+	}
+	pid := m.attachedPid
+	if m.cmd != nil && m.cmd.Process != nil {
+		pid = m.cmd.Process.Pid
+	}
+	if pid <= 0 {
+		return HandoffState{}, false
+	}
+	state := HandoffState{
+		Pid:       pid,
+		Port:      m.port,
+		URL:       m.url,
+		Bin:       m.bin,
+		Home:      m.home,
+		LogPath:   m.logPath,
+		CreatedAt: time.Now(),
+	}
+	m.stopping = true
+	m.running = false
+	m.cmd = nil
+	m.attachedPid = 0
+	if m.child != nil {
+		// 仅停止本进程 tail 读取，保留日志文件供运行中的 dsh 继续写入。
+		m.child.closeOut()
+		m.child = nil
+	}
+	if m.watchStop != nil {
+		close(m.watchStop)
+		m.watchStop = nil
+	}
+	if m.cancel != nil {
+		m.cancel()
+		m.cancel = nil
+	}
+	m.logf("dsh detached for hot handoff pid=%d port=%d", pid, state.Port)
+	return state, true
+}
+
+// Attach 接管由旧 DshShell 交接过来的运行中 dsh 进程。
+// 会双重校验 PID 存活与本地端口连通性，校验不通过时返回 false，调用方应回退到正常 Start。
+func (m *Manager) Attach(h HandoffState) bool {
+	if h.Pid <= 0 || h.Port <= 0 || h.URL == "" {
+		return false
+	}
+	age := time.Since(h.CreatedAt)
+	if age < -time.Minute || age > 2*time.Minute {
+		return false
+	}
+	if !processAlive(h.Pid) {
+		return false
+	}
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", h.Port), 500*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+
+	m.mu.Lock()
+	if m.running {
+		m.mu.Unlock()
+		return false
+	}
+	m.running = true
+	m.stopping = false
+	m.cmd = nil
+	m.child = nil
+	m.attachedPid = h.Pid
+	m.port = h.Port
+	m.url = h.URL
+	if h.Bin != "" {
+		m.bin = h.Bin
+	}
+	if h.Home != "" {
+		m.home = h.Home
+	}
+	m.logPath = h.LogPath
+	m.exit = 0
+	m.errMsg = ""
+	watchStop := make(chan struct{})
+	done := make(chan struct{})
+	m.watchStop = watchStop
+	m.done = done
+	onURL := m.onURL
+	m.notifyLocked()
+	m.mu.Unlock()
+
+	m.logf("dsh attached from hot handoff pid=%d port=%d", h.Pid, h.Port)
+	go m.watchAttached(h.Pid, h.LogPath, watchStop, done)
+	if onURL != nil {
+		onURL(h.URL, h.Port)
+	}
+	return true
+}
+
+func (m *Manager) watchAttached(pid int, logPath string, stop <-chan struct{}, done chan struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if processAlive(pid) {
+				continue
+			}
+			m.mu.Lock()
+			restart := false
+			if m.attachedPid == pid {
+				m.running = false
+				m.attachedPid = 0
+				m.watchStop = nil
+				m.logPath = ""
+				if logPath != "" {
+					_ = os.Remove(logPath)
+				}
+				if m.AutoRestart && !m.stopping {
+					restart = true
+					m.logf("attached dsh pid=%d exited unexpectedly, scheduling restart", pid)
+				}
+				m.notifyLocked()
+			}
+			m.mu.Unlock()
+			if restart {
+				m.handleUnexpectedExit()
+			}
+			return
+		}
+	}
+}
+
+// Stop terminates the child (spawned or attached) and waits for it to exit.
 func (m *Manager) Stop() {
 	m.mu.Lock()
 	m.stopping = true
 	cmd := m.cmd
+	attachedPid := m.attachedPid
+	logPath := m.logPath
+	watchStop := m.watchStop
 	done := m.done
-	if cmd == nil || cmd.Process == nil {
+	if (cmd == nil || cmd.Process == nil) && attachedPid <= 0 {
 		m.mu.Unlock()
 		return
 	}
+	if attachedPid > 0 {
+		m.running = false
+		m.attachedPid = 0
+		m.watchStop = nil
+		m.logPath = ""
+		if watchStop != nil {
+			close(watchStop)
+		}
+		m.notifyLocked()
+	}
 	m.mu.Unlock()
 
-	m.logf("stopping dsh pid=%d", cmd.Process.Pid)
-	_ = cmd.Process.Kill()
+	if cmd != nil && cmd.Process != nil {
+		m.logf("stopping dsh pid=%d", cmd.Process.Pid)
+		_ = cmd.Process.Kill()
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				m.logf("dsh did not exit in time")
+			}
+		}
+		return
+	}
+
+	m.logf("stopping attached dsh pid=%d", attachedPid)
+	killProcess(attachedPid)
+	if logPath != "" {
+		_ = os.Remove(logPath)
+	}
 	if done != nil {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
-			m.logf("dsh did not exit in time")
 		}
 	}
 }
@@ -424,14 +619,22 @@ func (m *Manager) Preflight(timeout time.Duration) error {
 	if err != nil {
 		return fmt.Errorf("preflight start: %w", err)
 	}
-	defer func() {
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		if child.cmd != nil {
+			_ = child.cmd.Wait()
+		}
+		// 进程退出后通知 fileTailReader 排空残余输出并返回 EOF。
 		child.closeOut()
-		// Kill the actually-started process (on Windows spawnDsh may wrap a
-		// .cmd shim into cmd /C, so the process lives on child.cmd, not cmd).
+	}()
+	defer func() {
 		if child.cmd != nil && child.cmd.Process != nil {
 			_ = child.cmd.Process.Kill()
-			_, _ = child.cmd.Process.Wait()
 		}
+		<-waitDone
+		child.closeOut()
+		child.removeLog()
 	}()
 
 	ready := make(chan error, 1)
@@ -450,7 +653,9 @@ func (m *Manager) Preflight(timeout time.Duration) error {
 
 	select {
 	case <-time.After(timeout):
-		_ = cmd.Process.Kill()
+		if child.cmd != nil && child.cmd.Process != nil {
+			_ = child.cmd.Process.Kill()
+		}
 		return fmt.Errorf("preflight: dsh did not become ready within %s", timeout)
 	case err := <-ready:
 		if err != nil {

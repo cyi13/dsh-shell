@@ -2,10 +2,7 @@ module github.com/cyi13/dsh-shell
 
 go 1.25.0
 
-require (
-	github.com/creack/pty v1.1.24
-	github.com/wailsapp/wails/v3 v3.0.0-beta.16
-)
+require github.com/wailsapp/wails/v3 v3.0.0-beta.16
 
 require (
 	github.com/adrg/xdg v0.5.3 // indirect
