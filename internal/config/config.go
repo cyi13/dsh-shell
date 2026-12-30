@@ -13,7 +13,8 @@ import (
 
 // Config is the persisted desktop-shell configuration.
 type Config struct {
-	Remote RemoteAccess `json:"remoteAccess"`
+	KeepAwakeOnAC bool         `json:"keepAwakeOnAC"`
+	Remote        RemoteAccess `json:"remoteAccess"`
 	// Port is the preferred port for the dsh web server (0 = let dsh pick /
 	// use default 3080). The shell keeps the port stable across restarts so
 	// the same authenticated cookie stays valid for the browser session.

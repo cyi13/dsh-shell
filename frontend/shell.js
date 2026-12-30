@@ -104,6 +104,7 @@ async function refresh() {
 
 function readForm() {
   return {
+    keepAwakeOnAC: $("keepAwakeOnAC").checked,
     remoteAccess: {
       enabled: $("remoteEnabled").checked, mode: $("remoteMode").value,
       domain: $("remoteDomain").value.trim().toLowerCase(),
@@ -124,6 +125,7 @@ function readForm() {
 
 function populateForm(cfg) {
   const remote = cfg.remoteAccess;
+  $("keepAwakeOnAC").checked = Boolean(cfg.keepAwakeOnAC);
   $("remoteEnabled").checked = remote.enabled;
   $("remoteMode").value = remote.mode || "ssh";
   $("remoteDomain").value = remote.domain;
@@ -220,6 +222,8 @@ function renderRemote() {
   const r = readForm().remoteAccess;
   const ssh = r.mode === "ssh";
   $("remoteFields").hidden = !r.enabled;
+  $("awakeFields").hidden = !state.awakeStatus;
+  setText("awakeStatus", `当前状态：${state.awakeStatus}`);
   $("remoteDomain").disabled = !r.enabled;
   $("sshFields").hidden = !ssh;
   $("sshHost").disabled = $("sshPort").disabled = !r.enabled || !ssh;

@@ -97,6 +97,11 @@
                 <div class="field"><label for="sshPort">远程端口</label><input id="sshPort" class="short mono" type="number" min="1" max="65535" required></div>
                 <p class="meta" id="localTarget"></p>
               </div>
+              <div id="awakeFields" hidden>
+                <label class="field toggle-row"><span>接通电源时保持系统唤醒</span><input id="keepAwakeOnAC" type="checkbox" class="toggle" role="switch" aria-describedby="awakeHint"></label>
+                <p class="meta" id="awakeHint">允许锁屏和关闭显示器。拔掉电源或关闭远程访问时恢复系统睡眠策略。</p>
+                <p class="meta" id="awakeStatus" role="status"></p>
+              </div>
               <div id="remoteActions" hidden>
                 <div class="field"><span>访问地址</span><span id="remoteURL" class="mono"></span></div>
                 <div class="actions"><button type="button" id="remoteTest" class="tinted">测试连接</button><button type="button" id="remoteRetry">重新连接</button><button type="button" id="remoteCopy">复制地址</button><button type="button" id="remoteOpen">在浏览器打开 ↗</button></div>

@@ -232,6 +232,8 @@ func (s *ShellService) ServiceStartup(ctx context.Context, _ application.Service
 	}
 
 	s.remote.cfg = s.cfg.Remote
+	s.remote.keepAwakeOnAC = s.cfg.KeepAwakeOnAC
+	setWakeCallback(s.scheduleRemoteReconnect)
 	s.proc = dshproc.New(s.cfg.DshBin, s.cfg.HomeDir, port, s.cfg.Args(),
 		func(url string, port int) {
 			s.syncRemote(false)
@@ -353,6 +355,9 @@ func (s *ShellService) ServiceShutdown() error {
 	if s.proc != nil {
 		s.remote.mu.Lock()
 		s.remote.closed = true
+		setWakeCallback(nil)
+		setKeepAwake(false)
+		setWakeMonitor(false)
 		s.remote.stop()
 		s.remote.mu.Unlock()
 		s.proc.Cleanup()
@@ -367,6 +372,7 @@ func (s *ShellService) ServiceShutdown() error {
 var version = "0.1.0"
 
 type Status struct {
+	AwakeStatus  string         `json:"awakeStatus"`
 	RemoteStatus string         `json:"remoteStatus"`
 	Dsh          dshproc.Status `json:"dsh"`
 	Update       updater.State  `json:"update"`
@@ -379,6 +385,7 @@ func (s *ShellService) GetStatus() Status {
 	remote, _ := s.remote.status.Load().(string)
 	return Status{
 		RemoteStatus: remote,
+		AwakeStatus:  awakeStatus(),
 		Dsh:          s.proc.StatusSnapshot(),
 		Update:       s.updater.StateSnapshot(),
 		Config:       s.cfg,
@@ -403,6 +410,7 @@ func (s *ShellService) showRestartingOverlay() {
 // 不依赖导航替换旧文档来清除遮罩。仍由原生 WebView 加载带认证信息的地址。
 func (s *ShellService) loadDshUI(url string) {
 	if s.window != nil {
+		hardenMainWebView(s.window)
 		s.window.ExecJS(clearRestartOverlayJS)
 		s.window.SetURL(url)
 	}
@@ -678,11 +686,16 @@ func (s *ShellService) SaveConfig(cfg config.Config) error {
 		return err
 	}
 	s.cfg = cfg
-	if old.Remote != cfg.Remote {
+	if old.Remote != cfg.Remote || old.KeepAwakeOnAC != cfg.KeepAwakeOnAC {
 		s.remote.mu.Lock()
-		s.remote.stop()
+		if old.Remote != cfg.Remote {
+			s.remote.stop()
+		}
+		s.remote.keepAwakeOnAC = cfg.KeepAwakeOnAC
 		s.remote.cfg = cfg.Remote
 		s.remote.mu.Unlock()
+		// 等服务设置应用后再读取实际端口；仅切换电源选项不重建隧道。
+		defer s.syncRemote(old.Remote != cfg.Remote)
 	}
 
 	// Apply changes that need a dsh restart (smooth — the window stays open
@@ -710,9 +723,6 @@ func (s *ShellService) SaveConfig(cfg config.Config) error {
 		}
 	}
 
-	if old.Remote != cfg.Remote {
-		s.syncRemote(true)
-	}
 	// Channel change: re-point the updater and re-check.
 	if cfg.Channel != "" && cfg.Channel != old.Channel && s.updater != nil {
 		log.Printf("[desktop] update channel set to %q", cfg.Channel)

@@ -6,10 +6,57 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
+
+// TestStartSuppliesUTF8Locale verifies the launched dsh process gets a UTF-8
+// locale when the desktop app itself was started without one.
+func TestStartSuppliesUTF8Locale(t *testing.T) {
+	t.Setenv("LANG", "")
+	t.Setenv("LC_ALL", "")
+	t.Setenv("LC_CTYPE", "")
+
+	dir := t.TempDir()
+	envFile := filepath.Join(dir, "lang.txt")
+	script := filepath.Join(dir, "fakedsh.sh")
+	content := fmt.Sprintf(`#!/bin/sh
+echo "LANG=$LANG" > %q
+echo "dsh web: http://127.0.0.1:34567/?token=faketok"
+sleep 30
+`, envFile)
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	urlCh := make(chan string, 1)
+	m := New(script, "", 0, nil,
+		func(url string, _ int) { urlCh <- url },
+		func(Status) {}, func(string) {})
+	if err := m.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer m.Cleanup()
+	select {
+	case <-urlCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for URL")
+	}
+
+	got, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "LANG=en_US.UTF-8"
+	if runtime.GOOS != "darwin" {
+		want = "LANG=C.UTF-8"
+	}
+	if !strings.Contains(string(got), want) {
+		t.Errorf("child locale = %q, want %q", strings.TrimSpace(string(got)), want)
+	}
+}
 
 func TestStartParsesURL(t *testing.T) {
 	dir := t.TempDir()

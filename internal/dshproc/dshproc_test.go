@@ -1,6 +1,10 @@
 package dshproc
 
-import "testing"
+import (
+	"runtime"
+	"strings"
+	"testing"
+)
 
 // TestURLRegex verifies the URL matcher handles both token and no-token forms.
 // Platform-independent (the shell-spawning lifecycle tests live in
@@ -32,5 +36,37 @@ func TestURLRegex(t *testing.T) {
 		} else if m != nil {
 			t.Errorf("line %q: unexpected match %q", c.line, m[0])
 		}
+	}
+}
+
+// TestWithUTF8Locale verifies a GUI-launched app supplies a locale without
+// overriding one the caller already chose.
+func TestWithUTF8Locale(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not use POSIX locales")
+	}
+	hasUTF8 := func(env []string) bool {
+		for _, entry := range env {
+			if strings.HasPrefix(entry, "LANG=") && strings.Contains(entry, "UTF-8") {
+				return true
+			}
+		}
+		return false
+	}
+	empty := []string{"HOME=/tmp"}
+	if env := withUTF8Locale(empty); !hasUTF8(env) {
+		t.Errorf("no LANG or LC_* set: expected a UTF-8 LANG, got %v", env)
+	}
+	for _, env := range [][]string{
+		{"LANG=C"},
+		{"LC_CTYPE=en_US.UTF-8"},
+		{"LC_ALL=C.UTF-8"},
+	} {
+		if got := withUTF8Locale(append([]string(nil), env...)); strings.Join(got, "\x00") != strings.Join(env, "\x00") {
+			t.Errorf("existing locale %v: got %v, want unchanged", env, got)
+		}
+	}
+	if env := withUTF8Locale([]string{"LANG="}); !hasUTF8(env) {
+		t.Errorf("empty LANG: expected a UTF-8 LANG, got %v", env)
 	}
 }

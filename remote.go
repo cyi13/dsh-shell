@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -21,17 +22,29 @@ import (
 	"github.com/cyi13/dsh-shell/internal/config"
 )
 
+var (
+	tunnelReadyTimeout = 25 * time.Second
+	tunnelRetryDelay   = 10 * time.Second
+	wakeReconnectDelay = 3 * time.Second
+)
+
 type remoteManager struct {
-	mu     sync.Mutex
-	cfg    config.RemoteAccess
-	port   int
-	cancel context.CancelFunc
-	done   chan struct{}
-	closed bool
-	status atomic.Value
+	keepAwakeOnAC bool
+	mu            sync.Mutex
+	cfg           config.RemoteAccess
+	port          int
+	cancel        context.CancelFunc
+	done          chan struct{}
+	wakeTimer     *time.Timer
+	closed        bool
+	status        atomic.Value
 }
 
 func (m *remoteManager) stop() {
+	if m.wakeTimer != nil {
+		m.wakeTimer.Stop()
+		m.wakeTimer = nil
+	}
 	if m.cancel != nil {
 		m.cancel()
 		<-m.done
@@ -52,6 +65,9 @@ func (s *ShellService) syncRemote(force bool) {
 	if !st.Running || st.URL == "" {
 		p = 0
 	}
+	valid := m.cfg.Enabled && p != 0 && m.cfg.Validate() == nil
+	setKeepAwake(m.keepAwakeOnAC && valid)
+	setWakeMonitor(valid && m.cfg.Mode == "ssh")
 	if !force && p == m.port {
 		return
 	}
@@ -76,43 +92,127 @@ func (s *ShellService) syncRemote(force bool) {
 	}
 }
 
+func (s *ShellService) scheduleRemoteReconnect(reason string) {
+	m := &s.remote
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || !m.cfg.Enabled || m.cfg.Mode != "ssh" || m.port == 0 || m.cfg.Validate() != nil {
+		return
+	}
+	if m.wakeTimer != nil {
+		m.wakeTimer.Stop()
+	}
+	log.Printf("[remote] 收到 %s 事件，%s 后重建 SSH 隧道", reason, wakeReconnectDelay)
+	m.wakeTimer = time.AfterFunc(wakeReconnectDelay, func() {
+		log.Printf("[remote] 开始执行 %s 触发的 SSH 隧道重建", reason)
+		s.syncRemote(true)
+	})
+}
+
 func tunnelArgs(c config.SSH, p int) []string {
 	return []string{
 		"-NT", "-S", "none", "-o", "ForkAfterAuthentication=no",
 		"-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-		"-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+		"-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1",
+		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
 		"-o", "PermitLocalCommand=yes", "-o", "LocalCommand=echo DSH_READY",
 		"-R", fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", c.RemotePort, p), c.Host}
+}
+
+// 只保留错误分类，不把 SSH 输出中的主机、用户和密钥路径带到界面。
+type tunnelDiagnostic struct {
+	line   bytes.Buffer
+	reason string
+}
+
+func (d *tunnelDiagnostic) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		part, rest, complete := bytes.Cut(p, []byte{'\n'})
+		d.line.Write(part)
+		if complete {
+			d.classify()
+		}
+		p = rest
+	}
+	return n, nil
+}
+
+func (d *tunnelDiagnostic) classify() {
+	line := strings.ToLower(d.line.String())
+	d.line.Reset()
+	switch {
+	case strings.Contains(line, "remote port forwarding failed"):
+		d.reason = "远程端口绑定失败，请检查占用或转发权限"
+	case strings.Contains(line, "permission denied"):
+		d.reason = "SSH 身份认证失败，请检查密钥"
+	case strings.Contains(line, "timed out"), strings.Contains(line, "timeout"):
+		d.reason = "SSH 连接超时"
+	case strings.Contains(line, "no route to host"), strings.Contains(line, "network is unreachable"), strings.Contains(line, "could not resolve hostname"), strings.Contains(line, "connection refused"):
+		d.reason = "SSH 服务器不可达"
+	}
+}
+
+func (d *tunnelDiagnostic) status() string {
+	d.classify()
+	if d.reason == "" {
+		return "SSH 断开，检查认证和端口，正在重试"
+	}
+	return d.reason + "，正在重试"
 }
 
 func (m *remoteManager) run(ctx context.Context, c config.SSH, p int, done chan struct{}) {
 	defer close(done)
 	for ctx.Err() == nil {
-		cmd := exec.CommandContext(ctx, "ssh", tunnelArgs(c, p)...)
+		attemptCtx, attemptCancel := context.WithCancel(ctx)
+		cmd := exec.CommandContext(attemptCtx, "ssh", tunnelArgs(c, p)...)
+		var diagnostic tunnelDiagnostic
+		cmd.Stderr = &diagnostic
 		out, err := cmd.StdoutPipe()
 		if err == nil {
 			err = cmd.Start()
 		}
 		if err != nil {
+			attemptCancel()
+			log.Printf("[remote] SSH 进程启动失败: %v", err)
 			m.status.Store("SSH 启动失败，请检查安装后重新连接")
 			return
 		}
+		var ready atomic.Bool
+		var timedOut atomic.Bool
+		// TUN/代理模式下 TCP connect 可能立即成功但握手卡死，此时 ServerAlive 尚未生效，
+		// 必须由宿主兜底限制握手就绪超时，避免单个 ssh 子进程永久挂死。
+		readyTimer := time.AfterFunc(tunnelReadyTimeout, func() {
+			if !ready.Load() {
+				timedOut.Store(true)
+				attemptCancel()
+			}
+		})
 		scan := bufio.NewScanner(out)
 		for scan.Scan() {
-			if scan.Text() == "DSH_READY" {
+			if scan.Text() == "DSH_READY" && ready.CompareAndSwap(false, true) {
+				readyTimer.Stop()
 				m.status.Store("隧道已连接")
+				log.Printf("[remote] SSH 隧道已连接 (remotePort=%d localPort=%d)", c.RemotePort, p)
 			}
 		}
 		_ = cmd.Wait()
+		readyTimer.Stop()
+		attemptCancel()
 		if ctx.Err() != nil {
 			return
 		}
-		m.status.Store("SSH 断开，检查认证和端口，正在重试")
+		status := diagnostic.status()
+		if timedOut.Load() {
+			status = "SSH 握手超时，正在重试"
+		}
+		m.status.Store(status)
+		log.Printf("[remote] SSH 隧道退出 (ready=%t timedOut=%t): %s", ready.Load(), timedOut.Load(), status)
 		// 与原 launchd 的默认重启间隔一致，避免连续失败时空转。
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(10 * time.Second):
+		case <-time.After(tunnelRetryDelay):
 		}
 	}
 }

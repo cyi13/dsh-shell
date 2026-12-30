@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -151,6 +152,30 @@ func replaceEnv(env []string, key, value string) []string {
 	return out
 }
 
+// withUTF8Locale adds a UTF-8 locale when the launching environment has none.
+// Finder/launchd starts the app without LANG or LC_*, and the PTY shells inherit
+// that: zsh in the C locale counts a multibyte prompt glyph by its bytes, so
+// its cursor calculations drift from the input line (zsh-autosuggestions then
+// draws the grey suggestion under the wrong cell). Keep a caller-set locale.
+func withUTF8Locale(env []string) []string {
+	for _, key := range []string{"LC_ALL", "LC_CTYPE", "LANG"} {
+		prefix := key + "="
+		for _, entry := range env {
+			if strings.HasPrefix(entry, prefix) && entry != prefix {
+				return env
+			}
+		}
+	}
+	switch runtime.GOOS {
+	case "windows":
+		return env
+	case "darwin":
+		return replaceEnv(env, "LANG", "en_US.UTF-8")
+	default:
+		return replaceEnv(env, "LANG", "C.UTF-8")
+	}
+}
+
 // resolveBin returns the dsh executable path.
 func (m *Manager) resolveBin() (string, error) {
 	if m.bin != "" {
@@ -190,6 +215,7 @@ func (m *Manager) Start() error {
 
 	cmd := exec.Command(bin, args...)
 	cmd.Env = os.Environ()
+	cmd.Env = withUTF8Locale(cmd.Env)
 	if m.home != "" {
 		cmd.Env = append(cmd.Env, "DSH_HOME="+m.home)
 	}
@@ -385,6 +411,7 @@ func (m *Manager) Preflight(timeout time.Duration) error {
 
 	cmd := exec.Command(bin, args...)
 	cmd.Env = os.Environ()
+	cmd.Env = withUTF8Locale(cmd.Env)
 	if home != "" {
 		cmd.Env = append(cmd.Env, "DSH_HOME="+home)
 	}

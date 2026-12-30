@@ -191,10 +191,10 @@ func main() {
 	mainMenu := app.Menu.New()
 	mainMenu.AddRole(application.AppMenu)  // About / Hide / Quit (Cmd+Q)
 	mainMenu.AddRole(application.EditMenu) // cut / copy / paste inside dsh
-	// 替换默认刷新，避免 Cmd+R 只刷新当前的启动页。
-	mainMenu.AddRole(application.ViewMenu)
-	mainMenu.FindByRole(application.ViewMenu).SetLabel("显示")
-	reload := mainMenu.FindByRole(application.Reload).SetLabel("重新加载 dsh 界面").SetEnabled(false)
+	// 「显示」菜单只保留手动点击入口，不绑定任何 WebView 快捷键（如 Cmd+R /
+	// Cmd+Shift+R / Cmd+0/+/- / Ctrl+Cmd+F），避免抢占 DSH 内部快捷键或误触刷新。
+	viewMenu := mainMenu.AddSubmenu("显示")
+	reload := viewMenu.Add("重新加载 dsh 界面").SetEnabled(false)
 	mainMenu.AddRole(application.WindowMenu) // minimise / zoom
 
 	// Start on the embedded splash. ServiceStartup loads the authenticated
@@ -231,6 +231,7 @@ func main() {
 	// reload replaces the document.
 	window.OnWindowEvent(events.Mac.WebViewDidFinishNavigation, func(_ *application.WindowEvent) {
 		log.Printf("[desktop] WebView navigation finished")
+		hardenMainWebView(window)
 		// WebView 可能在导航后才执行旧页面排队的遮罩脚本。
 		window.ExecJS(clearRestartOverlayJS)
 		svc.installExternalLinkBridge()
